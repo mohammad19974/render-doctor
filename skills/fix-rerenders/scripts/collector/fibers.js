@@ -33,17 +33,54 @@ export function ownerFiber(fiber) {
 //   - otherwise it was created during render (`identity`): same code, new closure, captured
 //     values unknown. The caller decides what that is worth: a handler (onClick) does not run
 //     during render, so the output is the same; anything else is not judged.
+//   - `unknown` when where it was made cannot be told: no owner (a production build, an element
+//     a Server Component made), a component React Compiler compiled (its callbacks live in the
+//     compiler's cache, which recreates one only when what it reads changed), or a function the
+//     owner took from a context, a state or store hook or a ref (it changed where it is kept).
 const fnVerdicts = new WeakMap(); // the new function -> verdict
 const WORSE = { equal: 0, identity: 1, unknown: 2, changed: 3 };
-// The hook of `f` (either version of the fiber) whose memoized value is `fn`, with the
-// dependencies it had in the other version.
+// `v` is `fn`, or an array or object holding it as one of its first 50 own data values (getters
+// never run). Listing an object's keys costs as much as it has keys (a store of 100k entries), so
+// the functions a plain object holds are listed once per object; an array is read by index. Objects
+// that change in place are read every time: a ref ({ current }) and a class instance (a store whose
+// handler fields are reassigned).
+const heldFns = new WeakMap(); // plain object -> the functions among its first 50 values
+const firstFns = (v) => {
+  const fns = new Set();
+  let n = 0;
+  for (const k in v) {
+    if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+    if (++n > 50) break;
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    if (d && typeof d.value === 'function') fns.add(d.value);
+  }
+  return fns;
+};
+function holds(v, fn) {
+  if (v === fn) return true;
+  if (!isObject(v) || typeof v === 'function') return false;
+  if (Array.isArray(v)) {
+    for (let i = 0, n = Math.min(v.length, 50); i < n; i++) { const d = Object.getOwnPropertyDescriptor(v, i); if (d && d.value === fn) return true; }
+    return false;
+  }
+  const proto = Object.getPrototypeOf(v);
+  if ((proto !== Object.prototype && proto !== null) || Object.getOwnPropertyDescriptor(v, 'current')) return firstFns(v).has(fn);
+  let fns = heldFns.get(v);
+  if (!fns) heldFns.set(v, (fns = firstFns(v)));
+  return fns.has(fn);
+}
+// The hook of `f` (either version of the fiber) whose memoized value is `fn` (or an object that
+// holds it: `useMemo(() => ({ onSave }), …)`), with the dependencies it had in the other version.
 function memoHookOf(f, fn) {
   for (const x of [f, f.alternate]) {
     if (!x || x.tag === 1) continue;
     let i = 0;
     for (let h = x.memoizedState; h && typeof h === 'object' && i < 100; h = h.next, i++) {
       const ms = h.memoizedState;
-      if (!Array.isArray(ms) || ms.length !== 2 || ms[0] !== fn || h.queue) continue;
+      if (!Array.isArray(ms) || ms.length !== 2 || h.queue || !(ms[0] === fn || (isObject(ms[0]) && holds(ms[0], fn)))) continue;
+      // A memo that lists `fn` among its dependencies uses it (`useMemo(() => ({ onSave }), [onSave])`):
+      // the function was made before it, not by it.
+      if (Array.isArray(ms[1]) && ms[1].includes(fn)) continue;
       const other = x === f ? f.alternate : f;
       let o = other && other.tag !== 1 ? other.memoizedState : null;
       for (let j = 0; o && typeof o === 'object' && j < i; j++) o = o.next;
@@ -52,6 +89,26 @@ function memoHookOf(f, fn) {
     }
   }
   return null;
+}
+// The function is kept somewhere `f` reads instead of made in its render: a compiled component's
+// cache, a context value, a state, reducer or store hook, a ref.
+function keptElsewhere(f, fn) {
+  for (const x of [f, f.alternate]) {
+    if (!x) continue;
+    const q = x.updateQueue;
+    if (q && typeof q === 'object' && q.memoCache) return true; // React Compiler
+    let c = x.dependencies && x.dependencies.firstContext;
+    for (let j = 0; c && typeof c === 'object' && j < 20; c = c.next, j++) if (holds(c.memoizedValue, fn)) return true;
+    if (x.tag === 1) continue; // a class keeps its state in one object, not a hook list
+    let i = 0;
+    for (let h = x.memoizedState; h && typeof h === 'object' && i < 100; h = h.next, i++) {
+      const ms = h.memoizedState;
+      if (h.queue) { if (holds(ms, fn)) return true; continue; }
+      // useRef: { current }
+      if (isObject(ms) && !Array.isArray(ms) && 'current' in ms && typeof ms.tag !== 'number' && holds(ms, fn)) return true;
+    }
+  }
+  return false;
 }
 function receivedAsProp(f, fn) {
   for (const x of [f, f.alternate]) {
@@ -87,15 +144,37 @@ export function fnVerdict(prevFn, nextFn, start, depth = 0) {
   if (!same) return 'changed';
   const known = fnVerdicts.get(nextFn);
   if (known) return known;
-  let out = 'identity';
+  // Stays unknown when the chain of owners ends (or is too long) before the function's origin.
+  let out = 'unknown';
   for (let f = start, hops = 0; f && hops < 6; hops++) {
     const hook = memoHookOf(f, nextFn);
     if (hook) { out = depsVerdict(hook.before, hook.deps, f, depth); break; }
-    if (!receivedAsProp(f, nextFn)) break; // created right here, during render
+    if (!receivedAsProp(f, nextFn)) { out = keptElsewhere(f, nextFn) ? 'unknown' : 'identity'; break; } // created right here, during render
     f = ownerFiber(f);
   }
   fnVerdicts.set(nextFn, out);
   return out;
+}
+
+// ---------- reparenting (remount detection) ----------
+// A same-data remount whose key did not change, under a parent that is still there, is an item
+// moved to another parent (a card dragged to another column): React cannot move an instance
+// between parents, and the key is already stable. A wrapper whose type switched
+// (`cond ? <A>{x}</A> : <B>{x}</B>`) unmounts the old parent in the same commit, so it is not this.
+// `old`: { key, parent } of the unmounted instance; `goneFibers`: every fiber this commit
+// unmounted (null when not known: then it is not a move).
+export function reparented(old, fiber, goneFibers) {
+  if (!old || !goneFibers || old.key == null || !old.parent) return false;
+  const el = elementFiber(fiber);
+  if (el.key !== old.key) return false;
+  const p = old.parent, pa = p.alternate || null;
+  if (goneFibers.has(p) || (pa && goneFibers.has(pa))) return false;
+  const np = el.return;
+  // A parent created in this commit (no alternate) is a wrapper that appeared around the item
+  // (`hl ? <Highlight key={id}><Row/></Highlight> : <Row key={id}/>`): a remount, not a move. The
+  // column a card is dragged into existed and re-rendered for it.
+  if (!np || np.alternate == null) return false;
+  return np !== p && np !== pa;
 }
 
 export const MAX_PROPS = 100;

@@ -92,17 +92,64 @@ test('content that differs between runs of the same code (a random id) is left o
   assert.match(r.ignored[0].example, /"id: (a1|c3)" \/ "id: (b2|d4)"/);
 });
 
-test('a text that is only sometimes there (a toast) is not a change, whichever samples caught it', () => {
+test('a toast that comes and goes on both sides is noise; on just one side it needs a check', () => {
   const with_ = [snap('save', ['Form', 'Saved!', 'Footer'])], without = [snap('save', ['Form', 'Footer'])];
-  for (const [before, after] of [[side(without, with_), side(with_, with_)], [side(with_, with_), side(with_, without)], [side(with_, without), side(without, without)]])
-    assert.equal(compareBehavior(before, after).status, 'same');
+  assert.equal(compareBehavior(side(without, with_), side(with_, without)).status, 'same');
+  for (const [before, after] of [[side(without, with_), twice(with_)], [twice(with_), side(with_, without)], [side(with_, without), twice(without)]])
+    assert.equal(compareBehavior(before, after).status, 'uncertain');
 });
 
-test('a style that flickers between runs of the same code (an animation) is left out', () => {
+test('only the new code intermittently fails: every sample counts regardless of order', () => {
+  const saved = [snap('save', ['Saved'])], failed = [snap('save', ['Failed'])];
+  for (const after of [side(saved, failed), side(failed, saved), side(saved, saved, failed)]) {
+    const r = compareBehavior(twice(saved), after);
+    assert.equal(r.status, 'uncertain');
+    assert.equal(r.uncertain[0].step, 'save');
+    assert.match(r.uncertain[0].message, /after.*Failed/);
+    assert.deepEqual(r.differences, []);
+  }
+});
+
+test('both sides vary, but the outcomes differ: transient failures are not noise', () => {
+  const toast = (text) => [snap('save', ['Form', ...(text ? [text] : []), 'Footer'])];
+  for (const [b, a] of [
+    [['Saved', null], [null, 'Failed']],
+    [['Saved', 'Pending'], ['Error: 500', 'Loading']],
+    [['Saved', 'Pending'], ['Pending', 'Failed']],
+    [['Pending', 'Saved'], ['Pending', 'Failed']],
+    [['Request Saved1', 'Request Saved2'], ['Request Error1', 'Request Error2']],
+    [['Saved 10:42', 'Saved 10:43'], ['Failed 10:44', 'Failed 10:45']],
+    [['Meeting 10:00 • 12:11', 'Meeting 10:00 • 12:12'], ['Meeting 11:00 • 12:13', 'Meeting 11:00 • 12:14']],
+  ]) {
+    const r = compareBehavior(side(...b.map(toast)), side(...a.map(toast)));
+    assert.equal(r.status, 'uncertain', JSON.stringify([b, a]));
+    assert.match(r.uncertain[0].message, /both/);
+  }
+});
+
+test('a changing label does not hide a stable change to another occurrence of the same label', () => {
+  const steps = (toast, status) => [snap('save', [toast, 'Order status', status])];
+  const r = compareBehavior(side(steps('Saved', 'Saved'), steps('Pending', 'Saved')),
+    side(steps('Saved', 'Failed'), steps('Pending', 'Failed')));
+  assert.equal(r.status, 'changed');
+  assert.match(r.differences[0].message, /Saved.*Failed/);
+});
+
+test('one-sided flicker in focus, title, navigation, a control or a style is uncertain', () => {
+  const base = [snap('edit', ['Draft'], { controls: ['input:checkbox\tDone\tchecked'] })];
+  for (const change of [{ focus: 'button' }, { title: 'Error' }, { url: '/error' },
+    { controls: ['input:checkbox\tDone\tunchecked'] }, { styles: [DARK] }]) {
+    const other = [{ ...base[0], ...change }];
+    assert.equal(compareBehavior(twice(base), side(base, other)).status, 'uncertain', JSON.stringify(change));
+  }
+});
+
+test('a style that flickers on both sides is left out; a newly stable style is uncertain', () => {
   const faded = 'rgb(0, 0, 0)|none|16px|400|normal|none|none|0.4';
   const before = side([snap('load', [['Spinner', PLAIN], 'Body'])], [snap('load', [['Spinner', faded], 'Body'])]);
   const after = side([snap('load', [['Spinner', faded], 'Body'])], [snap('load', [['Spinner', faded], 'Body'])]);
-  assert.equal(compareBehavior(before, after).status, 'same');
+  assert.equal(compareBehavior(before, before).status, 'same');
+  assert.equal(compareBehavior(before, after).status, 'uncertain');
 });
 
 test('a real change next to self-changing content is still caught', () => {
@@ -113,14 +160,23 @@ test('a real change next to self-changing content is still caught', () => {
   assert.equal(r.ignored.length, 1);
 });
 
-test('a time of day or an age that moved between the two measurements is a clock, not a change', () => {
-  const at = (clock, age) => [snap('load', ['Dashboard', `Updated ${clock}`, age])];
-  const r = compareBehavior(twice(at('10:42', '3 minutes ago')), twice(at('10:47 AM'.replace(' AM', ''), '8 minutes ago')));
-  assert.equal(r.status, 'same');
-  assert.equal(r.notes.length, 1);
-  assert.match(r.notes[0], /after load: 2 texts differ only in a time of day or an age/);
-  // A number that is not a clock is a change.
-  assert.equal(compareBehavior(twice([snap('load', ['Total 10'])]), twice([snap('load', ['Total 12'])])).status, 'changed');
+test('a stable time is data, even when it looks like a clock; a clock ticking on both sides is noise', () => {
+  const at = (t) => [snap('book', [t])];
+  for (const [from, to] of [['Appointment 09:00', 'Appointment 10:00'], ['10:42 AM', '10:47 AM'], ['3 minutes ago', '8 minutes ago']]) {
+    const r = compareBehavior(twice(at(from)), twice(at(to)));
+    assert.equal(r.status, 'changed');
+    assert.ok(r.differences[0].message.includes(to));
+  }
+  const clock = compareBehavior(side(at('10:42'), at('10:43')), side(at('10:44'), at('10:45')));
+  assert.equal(clock.status, 'same');
+  assert.equal(clock.ignored.length, 1);
+});
+
+test('changing text does not hide a consistent style change at that position', () => {
+  const at = (text, style) => [snap('book', [[text, style]])];
+  const r = compareBehavior(side(at('10:42', DARK), at('10:43', DARK)), side(at('10:44', LIGHT), at('10:45', LIGHT)));
+  assert.equal(r.status, 'changed');
+  assert.equal(r.differences[0].kind, 'style');
 });
 
 test('a URL that differs between runs of the same code is not compared', () => {
@@ -137,11 +193,11 @@ test('reports without snapshots are skipped with the reason, never refused', () 
   assert.match(none.reason, /before has no behavior snapshots \(measured with an older version\)/);
   assert.match(compareBehavior(undefined, undefined).reason, /before and after have no behavior snapshots/);
   const one = compareBehavior(twice(steps), side(steps));
-  assert.equal(one.status, 'skipped');
-  assert.match(one.reason, new RegExp(`after has 1 usable behavior snapshot and the check needs ${MIN_SAMPLES}`));
+  assert.equal(one.status, 'uncertain');
+  assert.match(one.uncertain[0].message, new RegExp(`after has 1 usable behavior snapshot and the check needs ${MIN_SAMPLES}`));
   const other = compareBehavior(twice(steps), twice([snap('load', ['x']), snap('extra', ['y'])]));
-  assert.equal(other.status, 'skipped');
-  assert.match(other.reason, /the scenario steps differ \(load vs load → extra\)/);
+  assert.equal(other.status, 'uncertain');
+  assert.match(other.uncertain[0].message, /the scenario steps differ \(load vs load → extra\)/);
 });
 
 test('a step whose snapshot failed is not checked; the other steps still are', () => {
@@ -152,23 +208,34 @@ test('a step whose snapshot failed is not checked; the other steps still are', (
   assert.equal(r.status, 'changed');
   assert.equal(r.checkedSteps, 1);
   assert.deepEqual(r.differences.map((d) => d.step), ['load']);
-  assert.match(r.notes.join('\n'), /after open: not checked, a snapshot could not be taken \(Execution context was destroyed\)/);
+  assert.equal(r.uncertain[0].step, 'open');
+  assert.match(r.uncertain[0].message, /Execution context was destroyed/);
   const nothing = compareBehavior(twice([broken]), twice([broken]));
-  assert.equal(nothing.status, 'skipped');
-  assert.match(nothing.reason, /no step could be captured on both sides/);
+  assert.equal(nothing.status, 'uncertain');
+  assert.equal(nothing.checkedSteps, 0);
+});
+
+test('partial, truncated or unsettled evidence never confirms the page is the same', () => {
+  const full = [snap('load', ['a']), snap('open', ['b'])];
+  for (const reason of [{ error: 'No snapshot' }, { truncated: true }, { settled: false }]) {
+    const partial = [full[0], { ...full[1], ...reason }];
+    const r = compareBehavior(twice(full), side(full, partial));
+    assert.equal(r.status, 'uncertain');
+    assert.equal(r.uncertain[0].step, 'open');
+  }
 });
 
 test('a difference captured while the page had not settled says so, and is still a difference', () => {
   const restless = snap('type', ['Results: 3'], { settled: false, unsettled: 'React still had work scheduled' });
   const r = compareBehavior(twice([snap('type', ['Results: 12'])]), twice([restless]));
   assert.equal(r.status, 'changed');
-  assert.match(r.notes.join('\n'), /after type: the page had not settled when it was captured \(React still had work scheduled\)/);
+  assert.match(r.uncertain[0].message, /the page had not settled when it was captured \(React still had work scheduled\)/);
 });
 
-test('a sample that ran other steps than the first is left out of its side', () => {
+test('a sample that ran other steps than the first cannot be silently dropped', () => {
   const steps = [snap('load', ['x'])];
   const r = compareBehavior(side(steps, [snap('load', ['x']), snap('odd', ['y'])], steps), twice(steps));
-  assert.equal(r.status, 'same');
+  assert.equal(r.status, 'uncertain');
   assert.equal(r.samples.before, 2);
 });
 

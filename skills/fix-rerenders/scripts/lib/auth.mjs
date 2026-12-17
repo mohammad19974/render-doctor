@@ -187,13 +187,13 @@ function domFacts() {
 
 // After the page was loaded and is ready: null, or a sentence saying that a login page is being
 // measured and what to do. `hasAuth`: a --storage-state was given.
-export async function checkLanded(page, requestedUrl, { hasAuth = false, file = '.react-perf/auth.json' } = {}) {
+export async function checkLanded(page, requestedUrl, { hasAuth = false, file = '.render-doctor/auth.json' } = {}) {
   let dom = {};
   try { dom = await page.evaluate(domFacts); } catch { /* the page navigated: the URL alone decides */ }
   const hit = loginSuspect({ requested: requestedUrl, landed: page.url(), dom });
   return hit ? { ...hit, message: loginMessage(hit, { requestedUrl, hasAuth, file }) } : null;
 }
-export function loginMessage(hit, { requestedUrl, hasAuth = false, file = '.react-perf/auth.json' } = {}) {
+export function loginMessage(hit, { requestedUrl, hasAuth = false, file = '.render-doctor/auth.json' } = {}) {
   const fix = hasAuth
     ? `The saved login (${file}) did not log the app in: it has expired, or the app keeps its session somewhere that was not saved. Save it again: node probe.mjs --url <login url> --save-auth ${file}`
     : `If the app needs a login, save one once: node probe.mjs --url <login url> --save-auth ${file}, then pass --storage-state ${file}`;

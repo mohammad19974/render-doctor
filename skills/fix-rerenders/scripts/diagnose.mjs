@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Turn a measure.mjs report into ranked, evidence-backed findings.
-//   node diagnose.mjs .react-perf/before.json [--out .react-perf/findings.json] [--top 10] [--expensive-ms 1]
+//   node diagnose.mjs .render-doctor/before.json [--out .render-doctor/findings.json] [--top 10] [--expensive-ms 1]
 //        [--step <name>]   only one scenario step: the render report and the findings of that step
 //
 // Output starts with the RENDER REPORT (lib/render-report.mjs): a 0–100 render score, how many
@@ -35,6 +35,7 @@ import { inLibrary, shortenLibPath, sharedPackageOf } from './lib/paths.mjs';
 import { renderReport, formatRenderReport } from './lib/render-report.mjs';
 import { heaviestStep, formatProfile } from './lib/cpu-profile.mjs';
 import { stepReport, hasStepData, interactionComponents } from './lib/steps.mjs';
+import { stateActivity, formatActivity } from './lib/state-activity.mjs';
 
 const argv = process.argv.slice(2);
 const FLAGS = new Set(['--app-only', '--compact']);
@@ -701,6 +702,7 @@ const out = {
     : Object.fromEntries(['interactionRenders', 'interactionSelfMs', 'inpMs', 'interactionLoafMs', 'renders', 'reactSelfMs']
       .filter((k) => report.metrics[k]).map((k) => [k, report.metrics[k].median])),
   renderReport: rr,
+  stateActivity: stateActivity(fullReport, STEP),
   cpuProfile: profileStep && profiled[profileStep] ? { step: profileStep, cpu: fullReport.cpuProfile.cpu, ...profiled[profileStep] } : null,
   findings,
 };
@@ -714,6 +716,7 @@ const shown = (APP_ONLY ? findings.filter((f) => f.scope === 'app') : findings).
 const counts = [`${appCount} app`, ...(sharedCount ? [`${sharedCount} shared-package`] : []), `${libCount} third-party`].join(', ');
 if (rr) console.log(formatRenderReport(rr, { compact: COMPACT }).join('\n') + '\n');
 else console.log('RENDER REPORT unavailable: this report was written by an older measure.mjs (no per-step render causes). Measure again to get it.\n');
+if (!COMPACT && out.stateActivity.length) console.log(formatActivity(out.stateActivity) + '\n');
 if (STEP) console.log(`Only step "${STEP}"${stepHead ? ` (${stepHead.renders.median} renders, ${stepHead.selfMs.median} ms React, INP ${stepHead.inpMs.median} ms per run)` : ''}. Every count below is of this step alone.`);
 console.log(`Findings → ${outPath}  (${findings.length} total: ${counts}${hasTimings ? '' : ', NO TIMINGS: ranked by render counts'})`);
 console.log('Order: app root causes first (fix one hook/finding at a time, then re-measure), then app avoidable re-renders / costs, then shared-package, then interaction, then third-party, then load-only. All numbers are per run.'

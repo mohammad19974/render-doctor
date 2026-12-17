@@ -7,6 +7,28 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- The offline report now summarizes verdicts, filters cases by name or outcome and remembers the
+  selected case and tab in the URL. Includes keyboard navigation, a phone-sized case picker,
+  light/dark themes, compact layout, render-delta sorting and a partial component ownership tree.
+- **State & API** in the diagnosis and offline dashboard: per-step fetch/XHR counts, HTTP
+  errors, transport failures and pending requests next to observed hook changes and context
+  renders. Counts include steps without a React commit, collect no request payloads or URLs,
+  and never change the performance decision.
+- Chrome integration cases for Jotai, MobX, Signals, TanStack Query and SWR, including
+  targeted cache invalidation, optimistic updates, HTTP 409 rollback and explicit revalidation.
+- `npm run selftest:state` exercises React state, reducer bailouts, Context, external snapshots,
+  Zustand, Redux Toolkit / React Redux and real React Compiler builds in Chrome. The CI job
+  checks the named diagnosis, necessary and unnecessary updates, visible output and comparison
+  verdicts, then archives a combined interactive report for the fixture.
+- `npm run audit -- --url … --scenario …` measures and diagnoses a journey in one offline
+  `report.html`, with optional comparison via `--baseline`. Standalone `compare.mjs` accepts
+  `--html <file.html>`.
+- `npm run report -- <audit directories or verdicts and diagnoses>` combines multiple cases into
+  a single interactive HTML file with step charts, searchable components, before/after diagnoses,
+  visible differences, statistical evidence and per-case printing. No web server or network needed.
+- `--behavior-samples N` captures at least N unmeasured samples per step. Scenarios can mark
+  known live text with `export const dynamicText = ['.live-clock']`; styling and controls still count.
+- Chrome smoke test for legacy React 17.0.2 alongside the full React 18 and 19 selftests.
 - **Brand assets.** A new logo (`assets/logo.svg`) replaces the plugin icon that used the React
   logo; `.claude-plugin/icon.png` is rendered from it. Also a README result card
   (`assets/results.svg`) and a GitHub social preview (`assets/social-preview.png`).
@@ -34,6 +56,13 @@ All notable changes to this project are documented here. The format follows
   different question, and none of them carries a measured before/after verdict.
 
 ### Fixed
+- Report text preserves slash-separated function calls and renders escaped inline code.
+  A behavior change now explains the blocked win. Metric baselines include units, zero baselines
+  use absolute deltas, and small positive chart bars remain visible.
+- Fixed appointment times are no longer mistaken for live clocks. The visible check aligns all
+  samples by position so a changing label cannot silence a stable change to its namesake. An
+  intermittent result on only one side, or incomplete snapshot coverage, now blocks a win with
+  `INCONCLUSIVE`. CLI, PR summaries and Stop guidance identify the affected step.
 - **CI unit job installs the engine's packages.** `.github/workflows/ci.yml` ran `npm test`
   without `npm ci --prefix skills/fix-rerenders/scripts`, so on a fresh runner the symbolicate
   and hook-call tests died with `ERR_MODULE_NOT_FOUND: source-map-js` and the auth test saw
@@ -41,15 +70,102 @@ All notable changes to this project are documented here. The format follows
   Node 20 and 22 alike). The job now installs the scripts package (with the npm cache the other
   jobs use) and sets `fail-fast: false`, so a Node 20 failure no longer cancels the Node 22 leg
   unseen.
+- **An object mutated in place is a change.** A class instance, an object beyond the size or depth
+  limits or an object inside a Set is also compared by a cheap fingerprint (key count, first
+  values, length, size), so `rows.push(r); setTable({ ...table })` no longer reads as an equal
+  value. An object with getters or hidden or symbol keys (MobX, react-hook-form `formState`) is
+  `unknown` even when it is the same object. A Set, Map or object whose entries are the same in
+  another order is a change. React development elements are compared by content again.
+- **A function prop of unknown origin is not "created during render".** With no owner chain
+  (production build, Server Component), a component compiled by React Compiler, or a function the
+  owner took from a context, a state, reducer or store hook or a ref, it is `unknown`, not an F1
+  finding. A `useMemo` that returns an object holding the function is followed to its dependencies.
+- **A moved item is not a remount (F12).** A same-data remount with an unchanged key whose old
+  parent is still mounted (a kanban card dragged to another column) is no longer counted.
+- **Collector overhead includes the unmount handler's time** (`collectorOverheadMs`).
+- **A feature PR is not a regression for adding needed renders.** A rise in render counts is excused
+  only when the avoidable renders (`avoidableRenders`, now a judged metric) did not rise at all, the
+  new `judgedRenders` (journey renders whose cause could be judged) rose with the count, and, for
+  the whole-run `renders`, the rise is inside the journey; renders that could not be judged are not
+  excused. The rows then read `+ … more, all needed` (`needed: true` in `verdict.json`) and the
+  verdict is `NO-CHANGE`. React render time is still judged on its own. Applies to `compare.mjs`
+  locally and in the PR check; reports without `judgedRenders` (1.5.0) are judged by the count as before.
+- **Edits through the shell void the proof.** `measure.mjs` records a fingerprint of the source files
+  (`codeState`, `lib/code-state.mjs`) and the Stop hook compares it with the code at the end, so a
+  formatter, `sed -i` or git no longer leaves an unproven change accepted. `track-edit` counts the
+  same files (now also `.mdx .svg .vue .svelte .astro` and `.env`; no tests, specs or stories).
+- **Hooks of another Claude Code session are ignored.** `session.mjs start` records the session id in
+  `ACTIVE`. In a monorepo, `start` in a sub-folder leaves `.render-doctor/ACTIVE-APP` at the repository
+  root so the hooks find the session when Claude works from the root. `ACTIVE` and the pointer are
+  written through a temporary file and a rename, `start` says when git could not answer and warns
+  when it replaces another app's pointer, and a failure removing the pointer on `end` is reported.
+  When the only `ACTIVE` belongs to another Claude Code session (after `/clear`), the Stop hook says
+  so and does not block.
+- **The code fingerprint is bounded and honest.** One time budget covers all its git commands (6 s of
+  the Stop hook's 10 s), the temporary index lives in a private `mkdtemp` folder and git runs with
+  `core.fsmonitor=false`. When it cannot be computed at stop time the hook decides from the edits it
+  saw and says so; `measure.mjs` prints a line when it has no fingerprint. It stores blobs of changed
+  and untracked files in the repository's object store (local only; `git gc` cleans them).
+- **The Stop hook still gets its turn after another plugin's.** It blocks at most once per stop and
+  records its block in `.render-doctor/STOP-BLOCKED`, instead of giving up and clearing `ACTIVE` when
+  another plugin's Stop hook had blocked first.
+- **The action's timeout example is consistent.** `docs/github-action.md` used `timeout-minutes: 20`
+  while the defaults allow about 64 minutes for both sides, so GitHub killed the job before the
+  action's own timeout wrote a summary. The example sets the three timeouts and `timeout-minutes: 35`,
+  with the rule (job timeout above 2 × their sum, plus setup).
 
 ### Changed
+- **Session folder renamed to `.render-doctor/`** (the package name; was `.react-perf/`). Baselines,
+  reports, verdicts, the scenario, auth state, HAR files and the hooks' `ACTIVE` now live there. An
+  existing `.react-perf/` folder is no longer read: move `before.json`, `scenario.mjs`, `auth.json` and
+  `api.har` into `.render-doctor/` to keep them, or measure a new baseline; an `ACTIVE` left in
+  `.react-perf/` no longer arms the hooks.
 - **Renamed.** The plugin is `render-doctor` (was `react-perf-agent`), the fixing skill `fix-rerenders`
   (was `react-perf-fix`), the authoring skill `write-fast-react` (was `writing-performant-react`) and
   the subagent `render-profiler` (was `react-perf-profiler`): `/render-doctor:fix-rerenders` instead
-  of `/react-perf-agent:react-perf-fix`. The session folder `.react-perf/` and the report format are
+  of `/react-perf-agent:react-perf-fix`. The session folder `.render-doctor/` and the report format are
   unchanged; reports written under the old name are still accepted. Reinstall the plugin under the
   new name (`claude plugin install render-doctor@render-doctor`). Entries below have been
   updated to the new names.
+- **GitHub Action comment step.** The PR comment is posted by its own step ("Post the PR comment",
+  `action.mjs comment`) from the measuring step's outputs. The docs now recommend
+  `actions/checkout` with `persist-credentials: false` and `fetch-depth: 0`.
+- **Recorded HAR files.** `docs/github-action.md` no longer says to commit `perf/api.har` after a
+  glance: a HAR holds API responses (user data, tokens), so commit one only when it was recorded
+  against test data.
+
+### Security
+- **The token is not in the measuring step.** That step no longer receives the `token` input (the
+  comment is posted by its own step, with the PR number taken from the event), and everything started
+  from the PR (install, dev server, measurement) gets the job's environment without `INPUT_*`,
+  `ACTIONS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`,
+  `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`. The action warns when `GITHUB_TOKEN` or `GH_TOKEN` is
+  set in the measuring step's environment. This does not stop PR code that runs on the runner from
+  tampering with later steps of the same job: the protection is the read-only token of a fork's
+  `pull_request` run and the refusal on `pull_request_target`; for a write token, post from a
+  separate job (see `docs/github-action.md`).
+- **`issue_comment` and `workflow_run` runs get a warning**: they have write access and secrets, and
+  the checked-out code is the workflow's responsibility.
+- **The PR's command output cannot issue workflow commands.** Output of install, server and
+  measurement, and the failed step's log tail, get a zero-width space before any `::` at the start
+  of a line (no fake annotations, `::add-mask::` or `::stop-commands::`).
+- **A fork's PR is not measured on `pull_request_target`** unless the new input `allow-fork-code:
+  'true'` is set: that run would execute the fork's code with the repository's write token.
+- **The comment to update is the token's own and starts with the marker.** Only such a comment,
+  written by the token's account (a bot for `GITHUB_TOKEN` or an app token, which get 401 or 403 on
+  `GET /user`), is edited, so a pasted or quoted marker cannot make the check overwrite someone
+  else's comment; any other GitHub error on that call is a failure, not a duplicate comment.
+- **Text from the PR is escaped in the summary and comment** (page errors, visible texts, step names,
+  warnings, finding causes, fix ids, scopes, cost text, skipped-check reasons): no links, images,
+  HTML, emphasis or `@mentions`; bare URLs and issue references (`#123`, `owner/repo#1`) are broken
+  with an invisible word joiner so they neither link nor create backlinks; log tails are fenced with
+  a fence longer than any backtick run in them. The `evidence` output and annotations stay plain.
+- **HAR files hold no request bodies and are private.** Request bodies are stored only as a SHA-256
+  (`postData._sha256`; older files still replay), and the `--record-har` file is written to a
+  temporary file with mode 0600 and renamed into place (a planted symlink is replaced; a failed
+  `chmod` is a warning). `measure.mjs` warns when its real path is not inside `.render-doctor/`. A HAR
+  still keeps query strings as recorded, response bodies and the SHA-256 of request bodies, which
+  can confirm a guessed body: a HAR with real credentials stays private.
 
 ## [1.5.0] — 2026-12-10
 

@@ -9,7 +9,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { report, component, flat, metric, tmp, writeJson, SCRIPTS } from './helpers/report.mjs';
-import { parseArgs, parseFailOn, prCheck, UsageError, DEFAULT_FAIL_ON } from '../skills/fix-rerenders/scripts/ci/pr-check.mjs';
+import { parseArgs, parseFailOn, prCheck, UsageError, DEFAULT_FAIL_ON, childEnv, commandProof } from '../skills/fix-rerenders/scripts/ci/pr-check.mjs';
 import { startServer, run, answers, liveCount, ServerError } from '../skills/fix-rerenders/scripts/ci/proc.mjs';
 
 const NODE = `"${process.execPath}"`;
@@ -28,7 +28,7 @@ test('arguments: the defaults of a minimal command line', () => {
   assert.equal(o.install, 'npm ci');
   assert.deepEqual([o.runs, o.cpu, o.top], [5, 4, 5]);
   assert.deepEqual(o.failOn, ['regressed', 'behavior-changed']);
-  assert.equal(o.outDir, '/work/.react-perf/pr-check');
+  assert.equal(o.outDir, '/work/.render-doctor/pr-check');
   assert.equal(o.id, 'search', 'the scenario name marks the comment');
   assert.equal(o.workingDirectory, '.');
   assert.deepEqual([o.startTimeoutMs, o.installTimeoutMs, o.measureTimeoutMs], [120000, 600000, 1200000]);
@@ -376,4 +376,33 @@ test('CLI: a check that could not run exits 3 and prints why', () => {
   assert.equal(r.status, 3, r.stderr);
   assert.match(r.stdout, /render-doctor pr-check: ERROR {2}\(fails the check\)\nbase: checkout failed — --base-dir not found/);
   assert.match(r.stdout, /Summary → .*out\/summary\.md/);
+});
+
+// ---------- what the PR's code is started with ----------
+test('childEnv: tokens, action inputs and the runner files are removed (any case); the app\'s own values stay', () => {
+  const dropped = ['INPUT_TOKEN', 'INPUT_ANYTHING', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_ENV', 'GITHUB_PATH',
+    'GITHUB_OUTPUT', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY', 'github_token', 'Gh_Token', 'input_token'];
+  const kept = ['PATH', 'HOME', 'NODE_ENV', 'MY_APP_SECRET', 'GITHUB_REPOSITORY', 'GITHUB_SHA', 'RUNNER_TEMP'];
+  const env = Object.fromEntries([...dropped, ...kept].map((k) => [k, `v-${k}`]));
+  const out = childEnv(env);
+  assert.deepEqual(Object.keys(out).sort(), [...kept].sort());
+  for (const k of kept) assert.equal(out[k], `v-${k}`);
+});
+
+test('commandProof: a line of command output that starts with "::" gets a zero-width space, so it is not a workflow command', () => {
+  const ZW = '\u200b';
+  assert.equal(commandProof()('ok\n::error::x\n  ::warning::y\n'), `ok\n${ZW}::error::x\n  ${ZW}::warning::y\n`);
+  assert.equal(commandProof()('::stop-commands::x'), `${ZW}::stop-commands::x`, 'the first line of the output counts');
+  assert.equal(commandProof()('a :: b\nc::d\n'), 'a :: b\nc::d\n', '"::" inside a line is untouched');
+});
+
+test('commandProof: a chunk that continues a line is not prefixed; the chunk after a complete line is', () => {
+  const ZW = '\u200b';
+  const mid = commandProof();
+  assert.equal(mid('partial line'), 'partial line');
+  assert.equal(mid('::not a command, same line\n'), '::not a command, same line\n', 'previous chunk ended mid-line');
+  assert.equal(mid('::error::now at a line start'), `${ZW}::error::now at a line start`, 'previous chunk ended with a newline');
+  const split = commandProof();
+  assert.equal(split('ok\n'), 'ok\n');
+  assert.equal(split('::warning::y\n'), `${ZW}::warning::y\n`);
 });

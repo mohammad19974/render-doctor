@@ -78,20 +78,40 @@ export function creationFrame(stack) {
 //    MAX_NODES values, and each object is looked at once in its life (the snapshot is cached by
 //    identity; so is the verdict of the last pair it was compared in, which is what makes a
 //    context value read by a thousand consumers one comparison).
+// 3. A part that is not read by content (beyond the limits below, a class instance, an object
+//    inside a Set) is compared by identity AND by a cheap fingerprint taken with the snapshot: its
+//    length or size and its first MAX_KEYS own data values, one level deep (nested objects by
+//    kind, size and identity). The same object whose fingerprint moved was mutated in place
+//    (`rows.push(r); setTable({ ...table })`): that is a real change, not an equal value. A part
+//    whose content cannot be verified at all (own accessors, hidden or symbol keys: reactive
+//    objects such as MobX's) is unknown even when it is the same object.
+// 4. Order is content: Set members, Map entries and object keys are compared in iteration order,
+//    which is the order a list renders them in.
 export const EQUAL = 'equal', DIFFERENT = 'different', UNKNOWN = 'unknown';
-// Limits. What is beyond them is compared by identity only: the same nested object is "the same"
-// (also when it was mutated in place: a mutation more than MAX_DEPTH levels down, under a copy of
-// the top level, is the one case this cannot see), another one is unknown.
+// Limits. What is beyond them is compared by identity and fingerprint (rule 3); a mutation the
+// fingerprint cannot see (inside a large array's middle, two levels below an instance) is the
+// blind spot that remains.
 export const MAX_DEPTH = 3; // levels of nesting that are read
 export const MAX_KEYS = 50; // per object, array, Map or Set
 export const MAX_NODES = 300; // values in one snapshot
+const MAX_FINGERPRINT = 1000; // values in the fingerprints of one snapshot
+// Built-in readers: a subclass (an Immer draft, a model extending Map) may define its own `size`
+// getter or iterator, and no code of the app runs while a value is read.
+const SET_SIZE = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+const MAP_SIZE = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+const SET_VALUES = Set.prototype.values, MAP_ENTRIES = Map.prototype.entries, MAP_KEYS = Map.prototype.keys, MAP_GET = Map.prototype.get;
+const DATE_TIME = Date.prototype.getTime;
+const TYPED_LENGTH = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), 'length').get;
+const BUFFER_BYTES = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const DATAVIEW_BYTES = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
 
 const hasOwn = Object.prototype.hasOwnProperty;
 const ELEMENT_OLD = Symbol.for('react.element'), ELEMENT_NEW = Symbol.for('react.transitional.element'), PORTAL = Symbol.for('react.portal');
 const T = (name) => Object.freeze({ token: name });
 // Structure markers of a snapshot. They are objects, so no value of the page can equal one.
 const T_OBJ = T('object'), T_NULL_OBJ = T('null-prototype object'), T_ARR = T('array'), T_SET = T('set'), T_MAP = T('map'), T_DATE = T('date'),
-  T_ELEMENT = T('element'), T_PORTAL = T('portal'), T_REF = T('ref'), T_FN = T('function'), T_NATIVE = T('native function'), T_OPAQUE = T('opaque');
+  T_ELEMENT = T('element'), T_PORTAL = T('portal'), T_REF = T('ref'), T_FN = T('function'), T_NATIVE = T('native function'), T_OPAQUE = T('opaque'),
+  T_MEMBER = T('object member'), T_FP = T('fingerprint'), T_ACC = T('accessor');
 
 // Identity of objects and functions as a number: a snapshot must not keep what it describes alive.
 const ids = new WeakMap();
@@ -138,15 +158,17 @@ const HANDLER_NAME = /^(?:on|handle|set|toggle|dispatch)(?:[A-Z_]|$)|^ref$|^(?:f
 const ASKED_DURING_RENDER = /^on(?:Render|Should|Format|Get|Is|Has|Can|Compute|Calculate|Resolve|Measure|Estimate)(?:[A-Z_]|$)/;
 export const isHandlerName = (name) => typeof name === 'string' && HANDLER_NAME.test(name) && !ASKED_DURING_RENDER.test(name);
 
-const order = (v) => { const t = typeof v; return t === 'number' ? 0 : t === 'string' ? 1 : t === 'bigint' ? 2 : t === 'boolean' ? 3 : t === 'undefined' ? 4 : v === null ? 5 : 6; };
-// Set members and Map keys in one canonical order, so that insertion order does not matter.
-function byValue(a, b) {
-  const d = order(a) - order(b);
-  if (d) return d;
-  if (typeof a === 'symbol') return String(a.description) < String(b.description) ? -1 : 1;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 const primitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function');
+// React development builds put a non-enumerable `key` (React 17/18: also `ref`) getter on the
+// props of every keyed element, which warns when read. It is not content.
+function reactWarningKey(v, k) {
+  if (k !== 'key' && k !== 'ref') return false;
+  const d = Object.getOwnPropertyDescriptor(v, k);
+  return !!d && !d.enumerable && typeof d.get === 'function' && d.get.isReactWarning === true;
+}
+// DOM nodes and windows are places: React compares them by identity, and their own keys are
+// React's bookkeeping (__reactFiber$…), which changes on every render.
+const isPlace = (v) => (typeof Node === 'function' && v instanceof Node) || (typeof Window === 'function' && v instanceof Window);
 
 class TooLarge extends Error {}
 // Appends the tokens of `v` to st.t. Whatever cannot be read becomes T_OPAQUE with its identity
@@ -164,7 +186,8 @@ function build(v, depth, st, key) {
     return;
   }
   // A ref object ({ current }) is a place, not a value.
-  if (depth > MAX_DEPTH || key === 'ref') { opaque(v, st, depth > MAX_DEPTH ? 'deep' : 'ref'); return; }
+  if (key === 'ref') { opaque(v, st, 'ref'); return; }
+  if (depth > MAX_DEPTH) { opaque(v, st, 'deep', true); return; }
   const tag = v.$$typeof;
   if (tag !== undefined) {
     if (tag === ELEMENT_NEW || tag === ELEMENT_OLD) {
@@ -188,69 +211,152 @@ function build(v, depth, st, key) {
   }
   if (Array.isArray(v)) {
     const n = v.length;
-    if (n > MAX_KEYS) { opaque(v, st, 'large'); return; }
+    if (n > MAX_KEYS) { opaque(v, st, 'large', true); return; }
     st.t.push(T_ARR, n);
     for (let i = 0; i < n; i++) build(v[i], depth + 1, st, null);
     return;
   }
   const proto = Object.getPrototypeOf(v);
   if (proto === Object.prototype || proto === null) {
-    // Counted before anything is read; then every own key through its descriptor, so that a
-    // getter never runs (it may subscribe the component to something) and hidden content is seen.
-    let count = 0;
-    for (const k in v) {
-      if (!hasOwn.call(v, k)) continue;
-      // The first keys of the value itself are kept for preview(): listing the keys of a huge
-      // object costs the same every time it is asked, so it is asked once.
-      if (depth === 0 && count < 5) (st.head ||= []).push(k);
-      if (++count > MAX_KEYS) { opaque(v, st, 'large'); return; }
+    // The own keys, listed once (listing a huge object's keys costs the same every time): their
+    // number first, then every key through its descriptor, so that a getter never runs (it may
+    // subscribe the component to something) and hidden content is seen.
+    const all = Reflect.ownKeys(v);
+    if (depth === 0) { // for preview(): the first five string keys, without copying the rest
+      st.head = [];
+      for (let i = 0; i < all.length && st.head.length < 5; i++) if (typeof all[i] === 'string') st.head.push(all[i]);
     }
-    const keys = Reflect.ownKeys(v);
-    if (keys.length !== count) { opaque(v, st, 'hidden-keys'); return; } // non-enumerable or symbol keys
-    if (count > 1) keys.sort();
+    if (all.length > MAX_KEYS) { opaque(v, st, 'large'); fpKeys(v, st, all); return; }
+    // React's own warning getters on element props (key, ref) are not content.
+    const keys = all.filter((k) => !reactWarningKey(v, k));
+    // In iteration order (rule 4): `Object.entries(groups).map(…)` renders in this order.
     const at = st.t.length;
-    st.t.push(proto === null ? T_NULL_OBJ : T_OBJ, count);
-    for (let i = 0; i < count; i++) {
-      const d = Object.getOwnPropertyDescriptor(v, keys[i]);
-      if (!d || !('value' in d)) { st.t.length = at; opaque(v, st, 'accessors'); return; }
-      st.t.push(keys[i]);
-      build(d.value, depth + 1, st, keys[i]);
+    st.t.push(proto === null ? T_NULL_OBJ : T_OBJ, keys.length);
+    for (const k of keys) {
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      // Symbol or non-enumerable keys: content the comparison does not read (MobX's admin symbol,
+      // defineProperty state). Its fingerprint is kept, and the object stays unverified.
+      if (!d || typeof k === 'symbol' || !d.enumerable) { st.t.length = at; opaque(v, st, 'hidden-keys'); fpKeys(v, st, all); unverified(st, 'hidden-keys'); return; }
+      if (!('value' in d)) { st.t.length = at; opaque(v, st, 'accessors'); fpKeys(v, st, all); return; }
+      st.t.push(k);
+      build(d.value, depth + 1, st, k);
     }
     return;
   }
-  if (v instanceof Date) { st.t.push(T_DATE, v.getTime()); return; }
+  if (v instanceof Date) { st.t.push(T_DATE, DATE_TIME.call(v)); return; }
   if (v instanceof Set) {
-    if (v.size > MAX_KEYS) { opaque(v, st, 'large'); return; }
-    // Members by identity, as a Set compares them: objects as their id, in any order.
-    const values = [], objects = [];
-    for (const x of v) (primitive(x) ? values : objects).push(primitive(x) ? x : objId(x));
-    st.n -= v.size;
-    st.t.push(T_SET, values.length, objects.length, ...values.sort(byValue));
-    if (objects.length) { (st.o ||= []).push(...objects.sort((a, b) => a - b)); st.why ||= 'set-of-objects'; }
+    const size = SET_SIZE.call(v);
+    if (size > MAX_KEYS) { opaque(v, st, 'large', true); return; }
+    // Members in iteration order; objects by identity, as a Set compares them, plus their
+    // fingerprint (rule 3): `item.done = true; setSel(new Set(sel))` is a real change.
+    st.n -= size;
+    st.t.push(T_SET, size);
+    for (const x of SET_VALUES.call(v)) {
+      if (primitive(x)) { st.t.push(x); continue; }
+      st.t.push(T_MEMBER);
+      (st.o ||= []).push(objId(x));
+      st.why ||= 'set-of-objects';
+      fingerprint(x, st);
+    }
     return;
   }
   if (v instanceof Map) {
-    if (v.size > MAX_KEYS) { opaque(v, st, 'large'); return; }
-    const keys = [...v.keys()];
-    if (!keys.every(primitive)) { opaque(v, st, 'map-of-objects'); return; }
+    if (MAP_SIZE.call(v) > MAX_KEYS) { opaque(v, st, 'large', true); return; }
+    const keys = [...MAP_KEYS.call(v)];
+    if (!keys.every(primitive)) { opaque(v, st, 'map-of-objects', true); return; }
     st.t.push(T_MAP, keys.length);
-    for (const k of keys.sort(byValue)) { st.t.push(k); build(v.get(k), depth + 1, st, null); }
+    for (const k of keys) { st.t.push(k); build(MAP_GET.call(v, k), depth + 1, st, null); }
     return;
   }
-  // Other class instances (URL, RegExp, Promise, typed arrays, models, DOM nodes) keep their
-  // content out of own keys.
-  opaque(v, st, 'instance');
+  // Other class instances (models, clients, URL, RegExp, Promise, typed arrays, DOM nodes).
+  opaque(v, st, 'instance', true);
 }
-function opaque(v, st, why) {
+// `withFingerprint`: a value that may hold content (rule 3). Never for functions, refs and React's
+// own type objects, which are compared by identity alone.
+function opaque(v, st, why, withFingerprint = false) {
   st.t.push(T_OPAQUE);
   (st.o ||= []).push(objId(v));
   st.why ||= why;
+  if (withFingerprint) fingerprint(v, st);
 }
+
+// Content that cannot be verified unchanged: an identity no other snapshot holds, so the same
+// object compares as unknown instead of equal.
+let unverifiedSeq = 0;
+function unverified(st, why) {
+  (st.o ||= []).push(-(++unverifiedSeq));
+  st.why ||= why;
+}
+// One value of a fingerprint: primitives by value; objects and functions by kind and size, with
+// their identity in st.o. False when the fingerprint budget of the snapshot is spent.
+function fpValue(x, st) {
+  if (--st.f < 0) return false;
+  if (primitive(x)) { st.t.push(x); return true; }
+  (st.o ||= []).push(objId(x));
+  if (typeof x === 'function') st.t.push(T_FN);
+  else if (Array.isArray(x)) st.t.push(T_ARR, x.length);
+  else if (x instanceof Set) st.t.push(T_SET, SET_SIZE.call(x));
+  else if (x instanceof Map) st.t.push(T_MAP, MAP_SIZE.call(x));
+  else if (x instanceof Date) st.t.push(T_DATE, DATE_TIME.call(x));
+  else st.t.push(T_OPAQUE);
+  return true;
+}
+// The fingerprint of an object from its own keys (listed once by the caller, Reflect.ownKeys):
+// their exact number, then the first MAX_KEYS data values, non-enumerable ones included. A getter
+// is never run and makes the object unverifiable; so do symbol keys (MobX keeps an observable's
+// values behind its admin symbol, whose identity does not change). Private fields (#x) cannot be
+// seen at all.
+function fpKeys(v, st, keys, count = keys.length) {
+  st.t.push(T_FP, count);
+  // Symbols come last in an own-key listing: one past the first MAX_KEYS keys still counts.
+  if (keys.length > MAX_KEYS && typeof keys[keys.length - 1] === 'symbol') unverified(st, 'hidden-keys');
+  const n = Math.min(keys.length, MAX_KEYS);
+  for (let i = 0; i < n; i++) {
+    if (st.f <= 0) { unverified(st, 'large'); return; }
+    const k = keys[i];
+    if (typeof k === 'symbol') { unverified(st, 'hidden-keys'); continue; }
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    if (!d) continue;
+    if (!('value' in d)) { if (reactWarningKey(v, k)) continue; st.t.push(k, T_ACC); unverified(st, 'accessors'); continue; }
+    st.t.push(k);
+    if (!fpValue(d.value, st)) { unverified(st, 'large'); return; }
+  }
+}
+// A shallow, bounded description of an object that is not read by content (rule 3): sizes are
+// read first, a large array or typed array is described by its length alone, getters never run,
+// and React's own objects (elements, context, lazy) keep their identity alone.
+function fingerprint(v, st) {
+  if (isPlace(v) || hasOwn.call(v, '$$typeof')) return;
+  if (st.f <= 0) { st.t.push(T_FP); unverified(st, 'large'); return; } // the budget is spent: no more work
+  if (Array.isArray(v)) { st.t.push(T_FP, v.length); return; } // push, pop and splice change it
+  if (ArrayBuffer.isView(v)) { st.t.push(T_FP, v instanceof DataView ? DATAVIEW_BYTES.call(v) : TYPED_LENGTH.call(v)); return; }
+  if (v instanceof ArrayBuffer) { st.t.push(T_FP, BUFFER_BYTES.call(v)); return; }
+  if (v instanceof Date) { st.t.push(T_FP, DATE_TIME.call(v)); return; }
+  if (v instanceof Set || v instanceof Map) {
+    const isMap = v instanceof Map, size = isMap ? MAP_SIZE.call(v) : SET_SIZE.call(v);
+    st.t.push(T_FP, size);
+    if (size > MAX_KEYS) return; // its size is all a large one is worth
+    for (const e of isMap ? MAP_ENTRIES.call(v) : SET_VALUES.call(v)) {
+      if (isMap ? !(fpValue(e[0], st) && fpValue(e[1], st)) : !fpValue(e, st)) { unverified(st, 'large'); return; }
+    }
+    return;
+  }
+  // A class instance, or a plain object too deep to read: its own keys. Listing them costs as
+  // much as there are keys, and such a value (a store, a cache) may sit unchanged in every render:
+  // past HUGE_KEYS they are listed once per object, and a key added to it in place is not seen.
+  const known = hugeKeys.get(v);
+  if (known) { fpKeys(v, st, known.first, known.count); if (known.symbol) unverified(st, 'hidden-keys'); return; }
+  const keys = Reflect.ownKeys(v);
+  if (keys.length > HUGE_KEYS) hugeKeys.set(v, { first: keys.slice(0, MAX_KEYS), count: keys.length, symbol: typeof keys[keys.length - 1] === 'symbol' });
+  fpKeys(v, st, keys);
+}
+const HUGE_KEYS = 1000;
+const hugeKeys = new WeakMap(); // object -> { first keys, count }, for objects over HUGE_KEYS keys
 
 // { t: tokens, o: identities of what could not be read (or null), why: the first reason,
 //   head: the first own keys of a plain object }.
 function snapshotOf(v) {
-  const st = { t: [], o: null, n: MAX_NODES, why: null, head: null };
+  const st = { t: [], o: null, n: MAX_NODES, f: MAX_FINGERPRINT, why: null, head: null };
   try {
     build(v, 0, st, null);
   } catch (e) {

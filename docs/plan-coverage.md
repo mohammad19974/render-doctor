@@ -35,11 +35,11 @@ writing performant code.
 |---|---|---|
 | Portable core first, Claude Code layer second | ✅ | `skills/fix-rerenders/` works without the plugin. Hooks, the subagent and evals are additions |
 | `name` matches the folder; description ≤ 1024 characters and says what and when | ✅ | `SKILL.md` frontmatter; `claude plugin validate --strict` passes |
-| Body under 500 lines; details in one-level `references/` | ✅ | fix-rerenders SKILL.md has 165 lines and three references; write-fast-react has 115 lines and one |
+| Body under 500 lines; details in one-level `references/` | ✅ | fix-rerenders SKILL.md has 324 lines and three references; write-fast-react has 115 lines and one |
 | Gerund skill name (`fixing-react-performance`) | ◐ | `fix-rerenders`, one skill for measuring and fixing (ADR-2); the second skill, for writing code, has a gerund name (`write-fast-react`, ADR-14) |
 | Scripts print small JSON; no custom MCP server | ✅ | Every script writes full results to a file and prints a short summary |
 | Scripts under `skills/<name>/scripts/`, not `bin/` | ✅ | |
-| Persistent state in `${CLAUDE_PLUGIN_DATA}` | ◐ | Baselines live in the project's `.react-perf/`. Dependencies install into the skill's `scripts/` folder, so the same command works in every agent (ADR-13) |
+| Persistent state in `${CLAUDE_PLUGIN_DATA}` | ◐ | Baselines live in the project's `.render-doctor/`. Dependencies install into the skill's `scripts/` folder, so the same command works in every agent (ADR-13) |
 | Hooks enforce, the skill instructs | ✅ | SKILL.md requires re-measuring after the last edit; the Stop hook enforces it in Claude Code |
 | Fully qualified MCP tool names | ◻ | SKILL.md names the Chrome DevTools MCP tools without a server prefix, because the server name depends on how the user installed it |
 | `claude` / `anthropic` not used in any name | ✅ | |
@@ -91,7 +91,7 @@ The plan's closing advice, to own the schema and treat sources as adapters, is f
 | Fixed CPU throttling | ✅ | `--cpu 4` by default; compare refuses different values |
 | No `useMemo`/`useCallback` for compiler-memoized components | ✅ | Diagnose actions change when `compiler` is detected; discipline eval |
 | Attempt cap, revert unproven changes | ✅ | SKILL.md: revert NO-CHANGE and REGRESSED changes; three attempts per finding at most |
-| plan-validate-execute (`.react-perf/plan.md`) | ✗ | Not required. The ordered `findings.json` plus "one finding per change" fills the same role; a separate plan file was judged ceremony for a loop whose every step is already gated |
+| plan-validate-execute (`.render-doctor/plan.md`) | ✗ | Not required. The ordered `findings.json` plus "one finding per change" fills the same role; a separate plan file was judged ceremony for a loop whose every step is already gated |
 | Stop hook requires a measurement newer than the last edit | ✅ | Also requires a fresh IMPROVED verdict, no setup mismatch and a real after report; it blocks at most once in a row |
 
 ## Data sources
@@ -177,9 +177,8 @@ rows; 400 is enough to dominate under 4× throttling and keeps runs fast).
 
 ## Known limitations
 
-- Verified end to end on React 19 and React 18.3 (development builds) in Chrome only. React 17 is
-  handled by the same code paths as 18 (`_debugSource`, lane layout, hook shapes) but has no
-  end-to-end test.
+- Full end-to-end demo on React 19 and React 18.3 (development builds) in Chrome only.
+  React 17.0.2 has narrower smoke coverage for a legacy root, a click, its renders and snapshots.
 - Hook names need React's hook inspection to line up with the hook list; when it does not, findings
   name hooks by position ("hook #i") and the call site is not shown. Effect re-runs (F15) are
   counted but their cost is not timed: effect bodies run outside render.

@@ -47,8 +47,8 @@ before/after code and when not to apply it; a field description in `references/r
 unit test in `tests/diagnose.test.mjs`; and, when it can be planted, a demo app bug with a selftest
 check plus its fix in `App.solution-example.jsx`.
 
-**Hooks.** Hooks must never crash or print invalid JSON, must stay silent when `.react-perf/ACTIVE`
-does not exist, and must not follow symlinks inside `.react-perf/`. Add a test in
+**Hooks.** Hooks must never crash or print invalid JSON, must stay silent when `.render-doctor/ACTIVE`
+does not exist, and must not follow symlinks inside `.render-doctor/`. Add a test in
 `tests/hooks.test.mjs` for every new branch.
 
 **Generated files.** After editing SKILL.md or the fix catalog, run `npm run build:agents-md`.

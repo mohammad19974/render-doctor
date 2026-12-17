@@ -3,7 +3,10 @@
 //   GITHUB_TOKEN=… node comment.mjs --repo owner/name --pr 123 --body-file summary.md [--id <name>] [--update-only]
 //
 // One comment per check: the body starts with a hidden marker (summary.mjs), and the comment
-// carrying it is edited in place on every push instead of a new one being added below it.
+// carrying it is edited in place on every push instead of a new one being added below it. Only a
+// comment the token's own account wrote counts: anyone can paste the marker into a comment, and
+// the check would then overwrite theirs (or fail to, and post nothing). The account is the one
+// GET /user names; a workflow or app token cannot ask that, and then a bot's comment counts.
 //
 // A token that may not write (a pull_request run from a fork gets a read-only GITHUB_TOKEN)
 // is not a failure of the check: the result is `forbidden`, and the caller falls back to the
@@ -23,7 +26,7 @@ export async function upsertComment({ repo, pr, token, body, id = '', updateOnly
   if (!Number.isInteger(+pr) || +pr <= 0) throw new Error(`Invalid pull request number: ${pr}`);
   if (!token) throw new Error('No token: set GITHUB_TOKEN (it needs pull-requests: write).');
   const tag = marker(id);
-  if (!body.includes(tag)) throw new Error(`The body does not carry the marker ${tag}: it could never be found again.`);
+  if (!body.startsWith(tag)) throw new Error(`The body does not start with the marker ${tag}: it could never be found again.`);
   const api = String(apiUrl).replace(/\/+$/, '');
   const call = async (method, path, payload) => {
     const res = await fetchImpl(`${api}${path}`, { method, body: payload ? JSON.stringify(payload) : undefined,
@@ -35,13 +38,20 @@ export async function upsertComment({ repo, pr, token, body, id = '', updateOnly
   };
   const refused = (r) => ({ action: r.status === 403 || r.status === 404 || r.status === 401 ? 'forbidden' : 'failed', status: r.status, message: r.json?.message || `HTTP ${r.status}` });
 
+  // Who the token writes as: a personal token can say; GITHUB_TOKEN and app tokens get 403 and
+  // write as a bot ("github-actions[bot]", "<app>[bot]").
+  const me = await call('GET', '/user');
+  if (!me.ok && me.status !== 401 && me.status !== 403) return refused(me); // a GitHub error: no guess, no duplicate comment
+  const login = me.ok && typeof me.json?.login === 'string' ? me.json.login : null;
+  const ours = (c) => (login ? c?.user?.login === login : c?.user?.type === 'Bot');
   // The newest comment with the marker (an older duplicate, from before a rename, stays as it is).
   let existing = null;
   for (let page = 1; page <= MAX_PAGES; page++) {
     const r = await call('GET', `/repos/${repo}/issues/${+pr}/comments?per_page=100&page=${page}`);
     if (!r.ok) return refused(r);
     const comments = Array.isArray(r.json) ? r.json : [];
-    for (const c of comments) if (typeof c?.body === 'string' && c.body.includes(tag)) existing = c;
+    // Starts with the marker: a bot that quotes a PR description holding the marker does not.
+    for (const c of comments) if (typeof c?.body === 'string' && c.body.startsWith(tag) && ours(c)) existing = c;
     if (comments.length < 100) break;
   }
   if (existing) {

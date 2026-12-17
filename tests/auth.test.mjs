@@ -112,10 +112,10 @@ test('a single-page app that renders its login in place is recognized by the for
 
 test('the message says what was asked for, what happened, and the command that fixes it', () => {
   const hit = loginSuspect({ requested: `${APP}/dashboard`, landed: `${APP}/login` });
-  const withAuth = loginMessage(hit, { requestedUrl: `${APP}/dashboard`, hasAuth: true, file: '.react-perf/auth.json' });
+  const withAuth = loginMessage(hit, { requestedUrl: `${APP}/dashboard`, hasAuth: true, file: '.render-doctor/auth.json' });
   assert.match(withAuth, /^NOT LOGGED IN\? Asked for https:\/\/app\.example\.com\/dashboard, but the page redirected to \/login\./);
-  assert.match(withAuth, /did not log the app in.*probe\.mjs --url <login url> --save-auth \.react-perf\/auth\.json/);
-  assert.match(loginMessage(hit, { requestedUrl: `${APP}/dashboard` }), /then pass --storage-state \.react-perf\/auth\.json/);
+  assert.match(withAuth, /did not log the app in.*probe\.mjs --url <login url> --save-auth \.render-doctor\/auth\.json/);
+  assert.match(loginMessage(hit, { requestedUrl: `${APP}/dashboard` }), /then pass --storage-state \.render-doctor\/auth\.json/);
 });
 
 test('probe.mjs refuses an unreadable --storage-state with the command to create it', () => {

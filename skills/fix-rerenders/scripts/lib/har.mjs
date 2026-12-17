@@ -9,8 +9,10 @@
 // stylesheets always come from the dev server: replaying them would serve the code from before
 // the edit.
 // The file is a HAR 1.2 log, so it opens in browser dev tools. It holds response bodies of the
-// app's API (possibly private data): keep it in .react-perf/, which is never committed. Request
-// headers and Set-Cookie response headers are not stored.
+// app's API (possibly private data): keep it in .render-doctor/, which is never committed; it is
+// written readable by its owner only. Request headers, request bodies (a login form's password)
+// and Set-Cookie response headers are not stored: a request body is kept as its SHA-256
+// (postData._sha256), which is all replay needs to tell two requests apart.
 // Anything that would freeze a wrong answer is left out of the recording and reported: a
 // request that failed, a body that could not be read, a body shorter than its Content-Length.
 //
@@ -33,8 +35,11 @@ const sha = (data) => createHash('sha256').update(data).digest('hex');
 // query ("?_=1796932318596", jQuery and many fetch wrappers add one to every GET) is not part of
 // the URL: with it, no request of a later run matched the recording and every one went live.
 const urlKey = (url) => unstamped(String(url));
-const keyOf = (method, url, postData) => `${String(method).toUpperCase()} ${url}${postData ? ' #' + sha(postData).slice(0, 16) : ''}`;
-export const requestKey = (method, url, postData) => keyOf(method, urlKey(url), postData);
+const bodyHash = (postData) => (postData ? sha(postData).slice(0, 16) : '');
+// The body of a recorded request: its hash, or the text an older file (or another tool) stored.
+const recordedBody = (request) => (typeof request?.postData?._sha256 === 'string' ? request.postData._sha256.slice(0, 16) : bodyHash(request?.postData?.text));
+const keyOf = (method, url, hash) => `${String(method).toUpperCase()} ${url}${hash ? ' #' + hash : ''}`;
+export const requestKey = (method, url, postData) => keyOf(method, urlKey(url), bodyHash(postData));
 
 // Headers that describe the bytes on the wire, not the decoded body that is stored.
 const DROP = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive']);
@@ -63,7 +68,7 @@ export function harEntry({ method, url, postData, status, statusText = '', heade
   return {
     startedDateTime: new Date(0).toISOString(), time: 0, cache: {}, timings: { send: 0, wait: 0, receive: 0 },
     request: { method: String(method).toUpperCase(), url, httpVersion: 'HTTP/1.1', headers: [], queryString: [], cookies: [], headersSize: -1,
-      bodySize: postData ? Buffer.byteLength(postData) : 0, ...(postData ? { postData: { mimeType: '', text: postData } } : {}) },
+      bodySize: postData ? Buffer.byteLength(postData) : 0, ...(postData ? { postData: { mimeType: '', text: '', _sha256: sha(postData) } } : {}) },
     response: { status, statusText, httpVersion: 'HTTP/1.1', cookies: [], redirectURL: headers.location || '', headersSize: -1, bodySize: content.size,
       headers: Object.entries(headers).filter(([k]) => !NOT_STORED.has(k.toLowerCase())).map(([name, value]) => ({ name, value: String(value) })), content },
   };
@@ -78,7 +83,7 @@ export const harLog = (entries) => ({ log: { version: '1.2', creator: { name: 'r
 export function harHash(har) {
   const nth = new Map();
   const lines = (har?.log?.entries || []).map((e) => {
-    const key = keyOf(e.request.method, e.request.url, e.request.postData?.text); // the URL as recorded: the hash of a file never changes
+    const key = keyOf(e.request.method, e.request.url, recordedBody(e.request)); // the URL as recorded: the hash of a file never changes
     const i = nth.get(key) || 0;
     nth.set(key, i + 1);
     return `${key} #${i} ${e.response.status} ${sha(e.response.content?.text || '').slice(0, 16)}`;
@@ -94,7 +99,7 @@ function parse(har) {
   for (const e of entries) {
     if (!e?.request?.url || !e.response || renderedEntry(e)) continue;
     count++;
-    const key = requestKey(e.request.method || 'GET', e.request.url, e.request.postData?.text);
+    const key = keyOf(e.request.method || 'GET', urlKey(e.request.url), recordedBody(e.request));
     const c = e.response.content || {};
     const list = byKey.get(key) || [];
     list.push({

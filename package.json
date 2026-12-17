@@ -8,6 +8,9 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "setup": "npm install --prefix skills/fix-rerenders/scripts && npm install --prefix examples/demo-app",
+    "audit": "node skills/fix-rerenders/scripts/audit.mjs",
+    "report": "node skills/fix-rerenders/scripts/report.mjs",
+    "pretest": "node -e \"try{require.resolve('source-map-js',{paths:['skills/fix-rerenders/scripts']})}catch{console.error('Missing engine dependencies. Run once: npm run setup');process.exit(1)}\"",
     "test": "node --test tests/*.test.mjs",
     "build": "npm run build --prefix skills/fix-rerenders/scripts",
     "build:agents-md": "node tools/build-agents-md.mjs",
@@ -17,6 +20,7 @@
     "demo:react18": "npm run dev --prefix examples/demo-app-react18",
     "selftest": "node skills/fix-rerenders/scripts/selftest.mjs",
     "selftest:react18": "node skills/fix-rerenders/scripts/selftest.mjs --url http://localhost:5174",
+    "selftest:state": "node examples/integrations/selftest.mjs",
     "validate": "claude plugin validate . --strict",
     "evals": "claude plugin eval . --tag trigger --tag negative --tag discipline --trust-plugin --no-publish"
   }

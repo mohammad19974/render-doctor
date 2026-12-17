@@ -423,10 +423,10 @@ test('unstable props passed by app code to a memoized library component remain a
   assert.equal(f.thirdParty, undefined, 'fixing inline props at src/Toolbar.tsx:42 is in app code');
 });
 
-test('writing output into a .react-perf directory creates a self-ignoring .gitignore', async () => {
+test('writing output into a .render-doctor directory creates a self-ignoring .gitignore', async () => {
   const { existsSync } = await import('node:fs');
   const dir = tmp();
-  const rp = join(dir, '.react-perf');
+  const rp = join(dir, '.render-doctor');
   const input = writeJson(dir, 'report.json', demoReport());
   const out = join(rp, 'findings.json');
   const r = runScript('diagnose.mjs', [input, '--out', out]);

@@ -254,9 +254,15 @@ startTransition(() => setTab(next));
 
 ## 12. Narrow store subscriptions (F16, F3)
 
-A store hook re-renders its component whenever the selected value changes by `Object.is`. A
-selector that returns a new object or array changes on every store update; in zustand v5 it can
-even throw "Maximum update depth exceeded".
+Choose the owner and the smallest read independently of the state library. Keep a local draft
+with its editor; derive totals from the source of truth; let a reducer return its current state
+for a no-op. Subscribe to the atom, query fields or store slice the UI actually uses, including
+pending and error state where shown. A write-only control should not subscribe to the entire
+value just to obtain a dispatcher.
+
+`useSyncExternalStore` compares snapshots with `Object.is`; React Redux's `useSelector` defaults
+to strict `===` equality. Under either default a freshly allocated object or array is different
+even if its fields are equal. In Zustand v5 an uncached snapshot can even cause an update loop.
 
 ```jsx
 // Avoid

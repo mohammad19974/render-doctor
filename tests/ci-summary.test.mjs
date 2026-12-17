@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { report, metric, flat, tmp, writeJson, runScript, SCRIPTS } from './helpers/report.mjs';
-import { renderSummary, evidenceLine, invalidReasons, marker } from '../skills/fix-rerenders/scripts/ci/summary.mjs';
+import { renderSummary, evidenceLine, invalidReasons, marker, plain, md as escapeMd } from '../skills/fix-rerenders/scripts/ci/summary.mjs';
 import { diffFindings } from '../skills/fix-rerenders/scripts/ci/findings-diff.mjs';
 
 function gate(before, after, extra = []) {
@@ -102,6 +102,20 @@ test('NO-CHANGE: says what did not move, and that no finding changed', () => {
   assert.match(md, /No finding was introduced, resolved or made worse \(1 on head, 1 on base\)\./);
 });
 
+test('INCONCLUSIVE: uncertain output explains the step without prescribing extra timing runs', () => {
+  const verdict = { verdict: 'inconclusive', perfVerdict: 'improved', behavior: { status: 'uncertain',
+    uncertain: [{ step: 'save', message: 'after alternated between Saved and <Failed> @someone' }] } };
+  const pr = result(verdict);
+  const md = renderSummary(pr);
+  assert.match(evidenceLine(pr), /visible behavior.*save/i);
+  assert.match(md, /save.*Saved.*\\<Failed\\>/);
+  assert.doesNotMatch(md, /@someone|more runs/i);
+  assert.match(md, /check\.text/);
+  const both = renderSummary(result({ ...verdict, perfVerdict: 'inconclusive' }));
+  assert.match(both, /more runs/i);
+  assert.match(both, /check\.text/);
+});
+
 test('INCONCLUSIVE: names the metric that moved without proof', () => {
   const noisy = { ...FAST, interactionSelfMs: metric([19, 45, 22, 60, 30]) };
   const verdict = gate(report({ metrics: FAST }), report({ metrics: noisy }));
@@ -169,7 +183,8 @@ test('a check that could not run names the side, the step, the message and the l
   assert.match(md, /The start command exited \(code 1\) before http:\/\/localhost:5173 answered\./);
   assert.match(md, /\*\*Last output of the failed step\*\* \(head start\)\n\n```\nerror when starting dev server:\nError: Port 5173 is already in use\n```/, 'ANSI colors are stripped');
   assert.match(md, /fails the check/);
-  assert.equal(evidenceLine(r), 'head: start failed — The start command exited (code 1) before http://localhost:5173 answered.');
+  // Markdown keeps the URL from linking; the plain-text form (the action's evidence output) is the text as it was.
+  assert.equal(plain(evidenceLine(r)), 'head: start failed — The start command exited (code 1) before http://localhost:5173 answered.');
 });
 
 // ---------- notes ----------
@@ -260,4 +275,59 @@ test('CLI: summary.mjs renders a result.json again', () => {
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^<!-- render-doctor:pr-check:search -->\n### render-doctor: REGRESSED/);
   assert.equal(spawnSync(process.execPath, [join(SCRIPTS, 'ci/summary.mjs')], { encoding: 'utf8' }).status, 2);
+});
+
+// ---------- text from the PR or its page is shown as text ----------
+const WJ = '\u2060';
+test('md(): escapes markdown, breaks mentions, bare URLs and issue references; plain() undoes all of it', () => {
+  assert.equal(escapeMd('[a] <b> !c *d* _e_ `f` ~g~ \\h'), '\\[a\\] \\<b\\> \\!c \\*d\\* \\_e\\_ \\`f\\` \\~g\\~ \\\\h');
+  assert.equal(escapeMd('@alice'), `@${WJ}alice`, 'no mention');
+  assert.equal(escapeMd('thanks @alice-b and @team/x'), `thanks @${WJ}alice-b and @${WJ}team/x`);
+  assert.equal(escapeMd('mail me @ home'), 'mail me @ home', 'a lone @ is left alone');
+  assert.equal(escapeMd('https://evil.example'), `https${WJ}://evil.example`);
+  assert.equal(escapeMd('www.evil.example'), `www${WJ}.evil.example`);
+  assert.equal(escapeMd('#123'), `#${WJ}123`);
+  assert.equal(escapeMd('owner/repo#45'), `owner/repo#${WJ}45`);
+  assert.equal(escapeMd('#hashtag'), '#hashtag', 'only numbers are references');
+  assert.equal(escapeMd(null), '');
+  assert.equal(escapeMd(undefined), '');
+  const all = 'a [b] <c> !d *e* _f_ `g` ~h~ \\i @alice https://evil.example www.evil.example #123 owner/repo#45 \\*end\\';
+  assert.notEqual(escapeMd(all), all);
+  assert.equal(plain(escapeMd(all)), all);
+});
+
+test('a hostile visible-text difference is shown inert in the comment', () => {
+  const verdict = gate({ ...report({ metrics: SLOW }), behavior: seen(DARK) }, { ...report({ metrics: FAST }), behavior: seen(LIGHT) });
+  assert.equal(verdict.verdict, 'behavior-changed');
+  verdict.behavior.differences[0].message = '<img src=x> @alice [click](https://evil.example) #12';
+  const md = renderSummary(result(verdict));
+  assert.doesNotMatch(md, /(^|[^\\])<img/m, 'no raw HTML');
+  assert.match(md, /\\<img src=x\\>/);
+  assert.doesNotMatch(md, /@alice/, 'no mention');
+  assert.ok(md.includes(`@${WJ}alice`));
+  assert.doesNotMatch(md, /\]\(https:\/\//, 'no link');
+  assert.ok(md.includes(`https${WJ}://evil.example`));
+  assert.doesNotMatch(md, /#12\b/, 'no issue reference');
+  assert.ok(md.includes(`#${WJ}12`));
+});
+
+test('the last output of a failed step is fenced so that it cannot close the fence', () => {
+  const error = (logTail, message = 'exited') => ({ stage: 'install', side: 'head', message, hint: null, logTail });
+  const triple = renderSummary(result(null, { outcome: 'error', error: error('npm ERR!\n```\n## injected heading') }));
+  assert.match(triple, /\n````\nnpm ERR!\n```\n## injected heading\n````\n/, 'a fence of 4 backticks around a log with a run of 3');
+  const long = renderSummary(result(null, { outcome: 'error', error: error('x\n``````\ny') }));
+  assert.match(long, /\n`{7}\nx\n`{6}\ny\n`{7}\n/, 'longer than any run in the text');
+  const plainLog = renderSummary(result(null, { outcome: 'error', error: error('just text') }));
+  assert.match(plainLog, /\n```\njust text\n```\n/, 'three backticks when the text has none');
+});
+
+test('a finding cause keeps its `code` spans and escapes the text around them', () => {
+  const verdict = gate(report({ metrics: FAST }), report({ metrics: SLOW }));
+  const diff = diffFindings({ findings: { findings: [] } }, { findings: { findings: [finding()] } }, { verdict });
+  diff.new[0].cause = 'props `style` and `on_Select` changed, <b>bold</b> @alice *star* https://evil.example';
+  const md = renderSummary(result(verdict, { findingsDiff: diff }));
+  const line = md.split('\n').find((l) => l.startsWith('| `Stats`'));
+  assert.ok(line, md);
+  assert.ok(line.includes('props `style` and `on_Select` changed,'), 'spans are untouched: ' + line);
+  assert.ok(line.includes(`\\<b\\>bold\\</b\\> @${WJ}alice \\*star\\* https${WJ}://evil.example`), line);
 });

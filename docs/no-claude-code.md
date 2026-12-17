@@ -30,7 +30,7 @@ runs in development mode (render timings need a dev or `react-dom/profiling`
 build; a production build gives render counts and causes only).
 
 ```bash
-git clone <this-repo-url> render-doctor && cd render-doctor
+git clone https://github.com/mohammad19974/render-doctor.git render-doctor && cd render-doctor
 npm run setup   # installs the engine's packages (playwright-core, source-map-js) and the demo app
 ```
 
@@ -44,7 +44,7 @@ Run this in **your React project** (not in this repository):
 ```bash
 cd /path/to/your-app
 node "$SCRIPTS/detect-env.mjs"     # React version, framework, dev URL, running servers, workspaces
-node "$SCRIPTS/session.mjs" start  # creates .react-perf/ (git-ignored artifacts) + ACTIVE marker
+node "$SCRIPTS/session.mjs" start  # creates .render-doctor/ (git-ignored artifacts) + ACTIVE marker
 ```
 
 Note the `!` lines it prints (monorepo workspaces → re-run with
@@ -63,8 +63,8 @@ responds.
 Capture a logged-in storage state once (never commit auth files):
 
 ```bash
-node "$SCRIPTS/probe.mjs" --url http://localhost:3000/login --save-auth .react-perf/auth.json
-# then pass --storage-state .react-perf/auth.json to probe.mjs and measure.mjs below
+node "$SCRIPTS/probe.mjs" --url http://localhost:3000/login --save-auth .render-doctor/auth.json
+# then pass --storage-state .render-doctor/auth.json to probe.mjs and measure.mjs below
 ```
 
 `probe.mjs --link-match <text>` also lists visible links and controls on a
@@ -72,7 +72,7 @@ page — the fastest way to learn the selectors and routes a scenario needs.
 
 ## 3. Write the scenario (the most important step)
 
-A scenario is an ES module at `.react-perf/scenario.mjs` that performs exactly
+A scenario is an ES module at `.render-doctor/scenario.mjs` that performs exactly
 the interaction that is slow:
 
 ```js
@@ -102,7 +102,7 @@ The rules that keep a measurement honest (full guide:
 
 ```bash
 node "$SCRIPTS/measure.mjs" --url http://localhost:5173 \
-  --scenario .react-perf/scenario.mjs --dry-run
+  --scenario .render-doctor/scenario.mjs --dry-run
 ```
 
 The scenario is frozen for the whole session: `compare.mjs` refuses a verdict
@@ -112,14 +112,14 @@ if its content changes between before and after.
 
 ```bash
 node "$SCRIPTS/measure.mjs" --url http://localhost:5173 \
-  --scenario .react-perf/scenario.mjs --runs 5 --cpu 4 \
-  --out .react-perf/before.json --label before
+  --scenario .render-doctor/scenario.mjs --runs 5 --cpu 4 \
+  --out .render-doctor/before.json --label before
 ```
 
 - Read the **WARNINGS** lines (production build, zero commits, no inputs,
   noisy metrics, page errors) and fix them before continuing.
-- The app calls a backend? Add `--record-har .react-perf/api.har` to this
-  first measurement and `--har .react-perf/api.har` to every later one: every
+- The app calls a backend? Add `--record-har .render-doctor/api.har` to this
+  first measurement and `--har .render-doctor/api.har` to every later one: every
   fetch/XHR response is recorded once and replayed in every run, so backend
   latency and changing data stop adding noise (code is never replayed).
 - Running from a monorepo root? Pass `--app-dir <app folder>`.
@@ -135,8 +135,8 @@ in your first step.
 ## 5. Diagnose, then fix one cause at a time
 
 ```bash
-node "$SCRIPTS/diagnose.mjs" .react-perf/before.json --top 10
-node "$SCRIPTS/diagnose.mjs" .react-perf/before.json --step <slow step>   # one step only
+node "$SCRIPTS/diagnose.mjs" .render-doctor/before.json --top 10
+node "$SCRIPTS/diagnose.mjs" .render-doctor/before.json --step <slow step>   # one step only
 ```
 
 The output starts with the **render report**: a 0–100 render score, every
@@ -163,10 +163,13 @@ Work top-down:
 
 ```bash
 node "$SCRIPTS/measure.mjs" --url http://localhost:5173 \
-  --scenario .react-perf/scenario.mjs --runs 5 --cpu 4 \
-  --out .react-perf/after.json --label after --expect-diff .react-perf/before.json
-node "$SCRIPTS/compare.mjs" .react-perf/before.json .react-perf/after.json
+  --scenario .render-doctor/scenario.mjs --runs 5 --cpu 4 \
+  --out .render-doctor/after.json --label after --expect-diff .render-doctor/before.json
+node "$SCRIPTS/compare.mjs" .render-doctor/before.json .render-doctor/after.json
 ```
+
+Add `--html .render-doctor/report.html` to `compare.mjs` for an offline report with expandable
+metric evidence and step and component breakdowns. It can contain page content; keep it local.
 
 `--expect-diff` stops after the warm-up run (`SAME CODE`, exit 1, nothing
 measured) when the page still runs the baseline's code — the dev server missed
@@ -174,10 +177,10 @@ your edit; check its log and measure again.
 
 | Verdict | Exit | Do this |
 |---|---|---|
-| `IMPROVED` | 0 | Keep the change. `cp .react-perf/after.json .react-perf/before.json` — the first time, keep the original (`cp .react-perf/before.json .react-perf/first.json`) for the final report. |
+| `IMPROVED` | 0 | Keep the change. `cp .render-doctor/after.json .render-doctor/before.json` — the first time, keep the original (`cp .render-doctor/before.json .render-doctor/first.json`) for the final report. |
 | `NO-CHANGE` | 1 | Revert the change (speculative memoization is clutter) and re-read the evidence. |
 | `REGRESSED` | 1 | Revert immediately. |
-| `INCONCLUSIVE` | 1 | Re-measure **both** sides with `--runs 10`, or follow the printed guidance for timing-only moves. |
+| `INCONCLUSIVE` | 1 | For uncertain behavior, resolve the snapshot or unstable result with a [scenario check](../skills/fix-rerenders/references/scenarios.md) first. For statistical uncertainty, re-measure **both** sides with `--runs 10` or follow the timing guidance. |
 | `BEHAVIOR-CHANGED` | 1 | The change alters what the user sees. Each `✗` line names the step and the difference. Fix the change, or revert it — re-measuring unchanged code cannot help. |
 | `INVALID` | 1 | Setup mismatch, page errors, or a broken measurement. Fix the cause, re-measure. |
 
@@ -194,7 +197,7 @@ evidence line, the changes (file:line, what, why, which finding), the checks
 you ran, and any findings you chose not to fix. Then:
 
 ```bash
-node "$SCRIPTS/session.mjs" end   # clears .react-perf/ACTIVE
+node "$SCRIPTS/session.mjs" end   # clears .render-doctor/ACTIVE
 ```
 
 Field reference for everything in the reports:

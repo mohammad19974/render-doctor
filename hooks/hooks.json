@@ -1,5 +1,5 @@
 {
-  "description": "render-doctor: during an active session (.react-perf/ACTIVE), track source edits and block finishing without a fresh IMPROVED before/after verdict.",
+  "description": "render-doctor: during an active session (.render-doctor/ACTIVE), track source edits and block finishing without a fresh IMPROVED before/after verdict.",
   "hooks": {
     "PostToolUse": [
       {

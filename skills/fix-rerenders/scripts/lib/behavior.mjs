@@ -14,9 +14,8 @@
 //
 // Snapshots are taken only in runs that are not measured (the warm-up and one extra run), after
 // the page settled, so they cost the measured runs nothing and a deferred or transition render
-// has landed. Two samples per side tell content that changes by itself (a clock, a random id, an
-// animation) from a change made by the code: what differs between runs of the same code is left
-// out, with a warning.
+// has landed. Variation at a matching position on both sides is reported as noise. Variation
+// on only one side is not evidence of equivalence: it can be an intermittent regression.
 
 export const BEHAVIOR_VERSION = 1;
 // The fewest snapshots of a side that can tell "changes by itself" from "changed by the code".
@@ -66,16 +65,17 @@ export function probeInPage() {
   return { commits: window.__RPA__ ? window.__RPA__.commitCount() : 0, mutations: s.mutations, pending, animating, roots: s.roots.length };
 }
 
-function captureInPage({ maxItems, maxControls, maxText }) {
+function captureInPage({ maxItems, maxControls, maxText, dynamicText }) {
   const view = { l: 0, t: 0, r: window.innerWidth, b: window.innerHeight };
   const clean = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
   const cut = (v, n) => (v.length > n ? v.slice(0, n - 1) + '…' : v);
   const field = (v) => v.replace(/\t/g, ' ');
   const styles = [], styleIds = new Map(), texts = [], controls = [];
-  let truncated = false, blocks = 0, run = null;
+  let truncated = false, blocks = 0, run = null, masked = 0;
   const flush = () => {
     if (!run) return;
-    const t = clean(run.raw);
+    const t = run.dynamic ? '⟨dynamic text⟩' : clean(run.raw);
+    if (run.dynamic) masked++;
     if (t) { if (texts.length < maxItems) texts.push(run.style + '\t' + cut(t, maxText)); else truncated = true; }
     run = null;
   };
@@ -165,6 +165,9 @@ function captureInPage({ maxItems, maxControls, maxText }) {
     const line = cs.textDecorationLine && cs.textDecorationLine !== 'none' ? cs.textDecorationLine : '';
     // text-decoration is drawn through descendants without being inherited by them.
     const deco = line && !ctx.deco.includes(line) ? (ctx.deco ? ctx.deco + ' ' + line : line) : ctx.deco;
+    // An explicit text-only exemption. Keep the style, the fact that there was text,
+    // adjacent inline content, and every control (including its accessible name).
+    const dynamic = ctx.dynamic || dynamicText.some((selector) => el.matches(selector));
     let id = -1;
     const kids = el.shadowRoot ? el.shadowRoot.childNodes : el.tagName === 'SLOT' && el.assignedNodes({ flatten: true }).length ? el.assignedNodes({ flatten: true }) : el.childNodes;
     for (const child of kids) {
@@ -173,9 +176,9 @@ function captureInPage({ maxItems, maxControls, maxText }) {
         if (!/\S/.test(child.data)) { if (run && run.block === block) run.raw += ' '; continue; }
         if (!textVisible(child, clip)) continue;
         if (id < 0) id = styleId(cs, bg, deco, opacity);
-        if (run && run.block === block && run.style === id) run.raw += child.data;
-        else { flush(); run = { block, style: id, raw: child.data }; }
-      } else if (child.nodeType === 1) walk(child, { clip, block, bg, deco, opacity });
+        if (run && run.block === block && run.style === id && run.dynamic === dynamic) run.raw += child.data;
+        else { flush(); run = { block, style: id, raw: child.data, dynamic }; }
+      } else if (child.nodeType === 1) walk(child, { clip, block, bg, deco, opacity, dynamic });
     }
     if (!inline) flush();
   };
@@ -187,7 +190,7 @@ function captureInPage({ maxItems, maxControls, maxText }) {
     url: location.pathname + location.search + location.hash,
     title: clean(document.title),
     focus: active && active !== document.body && active !== document.documentElement ? describe(active).replace('\t', ' ').trim() : null,
-    styles, texts, controls, truncated,
+    styles, texts, controls, truncated, masked,
   };
 }
 
@@ -224,7 +227,7 @@ export const settleTimeouts = (cpu = 1) => ({ quietMs: 400, timeoutMs: Math.roun
 
 // One run's recorder. `take(step)` is called where the scenario leaves a step and when it ends.
 // A snapshot that cannot be taken is recorded as such: it never fails the run.
-export function behaviorRecorder(page, { cpu = 1, cdp = null } = {}) {
+export function behaviorRecorder(page, { cpu = 1, cdp = null, dynamicText = [] } = {}) {
   const steps = [];
   const timeouts = settleTimeouts(cpu);
   // A request that has been open for seconds is a stream or a long poll, not a response the page waits for.
@@ -246,7 +249,7 @@ export function behaviorRecorder(page, { cpu = 1, cdp = null } = {}) {
         if (!s.settled) { entry.unsettled = s.why; gaveUp = true; }
         // Reading every visible text is the tool's work, not the page's: at full speed.
         if (cdp && cpu > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-        try { Object.assign(entry, await page.evaluate(captureInPage, LIMITS)); } finally {
+        try { Object.assign(entry, await page.evaluate(captureInPage, { ...LIMITS, dynamicText })); } finally {
           if (cdp && cpu > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: cpu }).catch(() => {});
         }
       } catch (e) { entry.error = firstLine(e); }
@@ -295,83 +298,118 @@ function align(a, b) {
   return ops;
 }
 
-// The differences between two item lists: items gone, items new, items that took another's place
-// (the k-th item gone and the k-th new one between the same neighbours), and items that kept
-// their key and changed their attribute (a text its style, a control its state).
-export function diffItems(a, b) {
-  const out = { removed: [], added: [], replaced: [], changed: [] };
+// Between two common neighbours, pair the k-th item gone with the k-th new one.
+function pairedIndices(a, b) {
+  const out = [];
   let gone = [], fresh = [];
   const close = () => {
-    const pairs = Math.min(gone.length, fresh.length);
-    for (let k = 0; k < pairs; k++) out.replaced.push({ i: gone[k], j: fresh[k], from: a[gone[k]], to: b[fresh[k]] });
-    for (const i of gone.slice(pairs)) out.removed.push({ i, item: a[i] });
-    for (const j of fresh.slice(pairs)) out.added.push({ j, item: b[j] });
+    for (let k = 0; k < Math.max(gone.length, fresh.length); k++) out.push([gone[k] ?? -1, fresh[k] ?? -1]);
     gone = []; fresh = [];
   };
   for (const [i, j] of align(a, b)) {
-    if (i >= 0 && j >= 0) { close(); if (a[i].attr !== b[j].attr) out.changed.push({ i, j, item: a[i], from: a[i].attr, to: b[j].attr }); }
+    if (i >= 0 && j >= 0) { close(); out.push([i, j]); }
     else if (i >= 0) gone.push(i); else fresh.push(j);
   }
   close();
   return out;
 }
 
-// What changes by itself: positions and keys that differ between samples of the same code.
-function volatility(samples, items) {
-  const v = { index: new Set(), attr: new Set(), keys: new Set(), count: 0, example: null };
-  const base = items(samples[0]);
-  for (const other of samples.slice(1)) {
-    const d = diffItems(base, items(other));
-    for (const x of d.removed) { v.index.add(x.i); v.keys.add(x.item.key); }
-    for (const x of d.added) v.keys.add(x.item.key);
-    for (const x of d.replaced) { v.index.add(x.i); v.keys.add(x.from.key); v.keys.add(x.to.key); }
-    for (const x of d.changed) v.attr.add(x.i);
-    const first = d.replaced[0] ? [d.replaced[0].from.key, d.replaced[0].to.key] : d.removed[0] ? [d.removed[0].item.key, null] : d.added[0] ? [null, d.added[0].item.key] : d.changed[0] ? [d.changed[0].item.key, d.changed[0].item.key] : null;
-    v.count += d.removed.length + d.added.length + d.replaced.length + d.changed.length;
-    v.example ||= first;
-  }
-  return v;
+// Align *each* sample to the first before snapshot. An insertion has an address in the gap
+// between two items, not a global text key: a flickering "Saved" toast cannot mask every "Saved".
+function columns(reference, samples) {
+  const slots = new Map();
+  samples.forEach((items, sample) => {
+    let next = 0, extra = 0;
+    for (const [i, j] of pairedIndices(reference, items)) {
+      if (i >= 0) { next = i + 1; extra = 0; }
+      if (j < 0) continue;
+      const slot = i < 0 ? `${next}:${extra++}` : i;
+      if (!slots.has(slot)) slots.set(slot, Array(samples.length).fill(null));
+      slots.get(slot)[sample] = items[j];
+    }
+  });
+  return slots;
 }
 
-// A time of day or an age ("12:04:31", "3 min ago") differs between two measurements made minutes
-// apart whatever the code does.
-const CLOCK = /\b\d{1,2}:\d{2}(?::\d{2})?(?:\s?[ap]\.?m\.?)?|\b(?:\d+|an?|few)\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?|h|hrs?|hours?)\s+ago\b|\bjust now\b/gi;
-const withoutClock = (s) => s.replace(CLOCK, '\u23f1');
-const clockOnly = (x, y) => x !== y && withoutClock(x) === withoutClock(y);
+// For each field (presence, text/name, style/state) compare stable values. A field changing
+// on both sides need not prevent comparison of the other fields at the same position.
+export function diffItems(a, b, { moreBefore = [], moreAfter = [], varies } = {}) {
+  const out = { removed: [], added: [], replaced: [], changed: [] };
+  const split = 1 + moreBefore.length;
+  for (const values of columns(a, [a, ...moreBefore, b, ...moreAfter]).values()) {
+    const from = values[0], to = values[split];
+    const moving = (read, field) => varies?.(values.slice(0, split).map(read), values.slice(split).map(read), field, values.find(Boolean));
+    if (values.includes(null)) {
+      // A toast can be intermittent in both builds but show different outcomes when present.
+      const left = values.slice(0, split), right = values.slice(split);
+      if (!left.some(Boolean) && right.every(Boolean)) out.added.push({ item: to });
+      else if (!right.some(Boolean) && left.every(Boolean)) out.removed.push({ item: from });
+      else moving((v) => v && JSON.stringify([v.key, v.attr]), 'optional');
+      continue;
+    }
+    if (!moving((v) => v.key, 'key') && from.key !== to.key) out.replaced.push({ from, to });
+    else if (!moving((v) => v.attr, 'attr') && from.attr !== to.attr)
+      out.changed.push({ item: from, from: from.attr, to: to.attr });
+  }
+  return out;
+}
+
+// Let a changing request id or a ticking clock vary, but never strip a stable time
+// elsewhere in that text. A token must vary *within* each side to qualify on both.
+function varyingPattern(values) {
+  const rows = [...values].map((s) => String(s).split(/(\s+|[?&=/])/));
+  if (rows.some((row) => row.length !== rows[0].length)) return null;
+  const pattern = [...rows[0]];
+  for (let i = 0; i < pattern.length; i++) {
+    if (rows.every((row) => row[i] === pattern[i])) continue;
+    if (rows.every((row) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(row[i]))) pattern[i] = { clock: true };
+    else if (rows.every((row) => /^[a-f\d-]+$/i.test(row[i]) && /\d/.test(row[i]))) pattern[i] = { id: true };
+    else return null;
+  }
+  return JSON.stringify(pattern);
+}
 
 function diffStep(label, before, after) {
-  const differences = [], ignored = [], notes = [];
+  const differences = [], ignored = [], uncertain = [];
   const add = (kind, count, message) => differences.push({ step: label, kind, count, message });
+  // Only compare stable values. Do not infer volatility from a string's shape: 09:00 can
+  // be a meeting time. Keep one example and a count per kind, even for a long list.
+  function varies(what, left, right, describe, numericNoise = false) {
+    const b = new Set(left), a = new Set(right);
+    if (b.size === 1 && a.size === 1) return false;
+    const both = b.size > 1 && a.size > 1;
+    const sameSet = both && b.size === a.size && [...b].every((v) => a.has(v));
+    const pattern = both && numericNoise && !sameSet ? varyingPattern(b) : null;
+    const noise = sameSet || (pattern !== null && pattern === varyingPattern(a));
+    const side = both ? 'both' : b.size > 1 ? 'before' : 'after';
+    const list = noise ? ignored : uncertain;
+    const existing = list.find((x) => x.what === what && x.side === (noise ? undefined : side));
+    if (existing) existing.count++;
+    else {
+      const sample = (set) => [...set].slice(0, 2).map(describe).join(' / ');
+      if (noise) ignored.push({ step: label, what, count: 1, example: sample(b) });
+      else {
+        const message = both ? `both sides varied with different ${what} outcomes (before: ${sample(b)}; after: ${sample(a)})`
+          : `${side} only: ${what} varied (${sample(b.size > 1 ? b : a)})`;
+        uncertain.push({ step: label, what, kind: 'unstable', side, count: 1, message });
+      }
+    }
+    return true;
+  }
   const b0 = before[0], a0 = after[0];
   for (const [what, read, describe] of [['URL', (s) => s.url, (v) => v || '(none)'], ['document title', (s) => s.title, (v) => quote(v || '')], ['focus', (s) => s.focus, (v) => v || 'nothing focused']]) {
-    if (read(b0) === read(a0)) continue;
-    const moving = [before, after].some((side) => side.some((s) => read(s) !== read(side[0])));
-    if (moving) ignored.push({ step: label, what, count: 1, example: `${describe(read(b0))} / ${describe(read(a0))}` });
-    else add(what === 'URL' ? 'url' : what === 'focus' ? 'focus' : 'title', 1, `${what}: ${describe(read(b0))} → ${describe(read(a0))}`);
+    if (varies(what, before.map(read), after.map(read), describe, what === 'URL') || read(b0) === read(a0)) continue;
+    add(what === 'URL' ? 'url' : what === 'focus' ? 'focus' : 'title', 1, `${what}: ${describe(read(b0))} → ${describe(read(a0))}`);
   }
   for (const [what, items] of [['text', textItems], ['control', controlItems]]) {
-    const vb = volatility(before, items), va = volatility(after, items);
-    const keys = new Set([...vb.keys, ...va.keys]);
-    const d = diffItems(items(b0), items(a0));
-    let skipped = 0;
-    const keep = (list, test) => list.filter((x) => { const drop = test(x); if (drop) skipped++; return !drop; });
-    const removed = keep(d.removed, (x) => vb.index.has(x.i) || keys.has(x.item.key));
-    const added = keep(d.added, (x) => va.index.has(x.j) || keys.has(x.item.key));
-    let replaced = keep(d.replaced, (x) => vb.index.has(x.i) || va.index.has(x.j) || keys.has(x.from.key) || keys.has(x.to.key));
-    const changed = keep(d.changed, (x) => vb.attr.has(x.i) || va.attr.has(x.j) || vb.index.has(x.i) || va.index.has(x.j));
-    const selfChanging = Math.max(vb.count, va.count); // the same content on both sides: counted once
-    if (selfChanging) {
-      const ex = vb.example || va.example;
-      const show = (key) => (what === 'text' ? quote(key) : controlName(key));
-      ignored.push({ step: label, what, count: selfChanging,
-        example: ex[0] !== null && ex[1] !== null && ex[0] !== ex[1] ? `${show(ex[0])} / ${show(ex[1])}` : show(ex[0] ?? ex[1]) });
-    }
+    const show = what === 'text' ? quote : controlName;
+    const { removed, added, replaced, changed } = diffItems(items(b0), items(a0), {
+      moreBefore: before.slice(1).map(items), moreAfter: after.slice(1).map(items),
+      varies: (b, a, field, item) => varies(what, b, a, (v) => field === 'key' ? show(v)
+        : field === 'attr' ? `${show(item.key)}: ${quote(v)}` : v ? show(JSON.parse(v)[0]) : '(absent)',
+      what === 'text' && field === 'key'),
+    });
     if (what === 'text') {
-      const clocks = replaced.filter((x) => clockOnly(x.from.key, x.to.key));
-      if (clocks.length) {
-        notes.push(`after ${label}: ${plural(clocks.length, 'text')} differ only in a time of day or an age (${quote(clocks[0].from.key)} → ${quote(clocks[0].to.key)}): read as a clock, not as a change.`);
-        replaced = replaced.filter((x) => !clocks.includes(x));
-      }
       // Style changes by property: "33 visible texts: color A → B".
       const groups = new Map();
       for (const x of changed) {
@@ -398,50 +436,57 @@ function diffStep(label, before, after) {
       if (added.length) add('control', added.length, `${plural(added.length, 'new visible control or image', 'new visible controls or images')}: ${added.slice(0, 3).map((x) => controlName(x.item.key)).join(', ')}${added.length > 3 ? ', …' : ''}`);
     }
   }
-  return { differences, ignored, notes };
+  return { differences, ignored, uncertain };
 }
 
 // The samples of one side that can be compared: complete, and of the same journey as the first.
 function samplesOf(behavior) {
-  const all = (behavior?.samples || []).filter((s) => s && Array.isArray(s.steps) && s.steps.length);
+  const all = (Array.isArray(behavior?.samples) ? behavior.samples : []).filter((s) =>
+    Array.isArray(s?.steps) && s.steps.length && s.steps.every((x) => typeof x?.step === 'string'));
   if (!all.length) return [];
-  const labels = (s) => s.steps.map((x) => x.step).join('\n');
+  const labels = (s) => JSON.stringify(s.steps.map((x) => x.step));
   return all.filter((s) => labels(s) === labels(all[0]));
 }
 
-// Compares the `behavior` field of two reports.
-//   status 'same'     nothing a user can see differs at the end of any step
-//          'changed'  something does: `differences[]` says what, after which step
-//          'skipped'  it could not be checked: `reason` says why (never a refusal by itself)
+// Old reports had no behavior field. Keep that explicit skip distinct from incomplete
+// evidence in reports that attempted capture. A confirmed difference takes precedence,
+// but accepting it must not also accept an uncertain step.
 export function compareBehavior(before, after) {
-  const skipped = (reason) => ({ status: 'skipped', reason, differences: [], ignored: [], notes: [] });
-  const missing = [['before', before], ['after', after]].filter(([, b]) => !b || !Array.isArray(b.samples)).map(([side]) => side);
-  if (missing.length) return skipped(`${missing.join(' and ')} ${missing.length > 1 ? 'have' : 'has'} no behavior snapshots (measured with an older version)`);
+  const out = { status: 'uncertain', differences: [], uncertain: [], ignored: [], maskedSteps: [], notes: [], checkedSteps: 0 };
+  const incomplete = (step, message) => out.uncertain.push({ step, kind: 'incomplete', message });
+  const missing = [['before', before], ['after', after]].filter(([, b]) => b === undefined).map(([side]) => side);
+  if (missing.length) return { ...out, status: 'skipped', reason: `${missing.join(' and ')} ${missing.length > 1 ? 'have' : 'has'} no behavior snapshots (measured with an older version)` };
   const bs = samplesOf(before), as = samplesOf(after);
-  for (const [side, list] of [['before', bs], ['after', as]]) {
-    if (list.length < MIN_SAMPLES)
-      return skipped(`${side} has ${list.length} usable behavior snapshot${list.length === 1 ? '' : 's'} and the check needs ${MIN_SAMPLES} to tell a change from content that changes by itself`);
+  out.samples = { before: bs.length, after: as.length };
+  for (const [side, list, raw] of [['before', bs, before], ['after', as, after]]) {
+    if (list.length < MIN_SAMPLES) {
+      incomplete('journey', `${side} has ${plural(list.length, 'usable behavior snapshot')} and the check needs ${MIN_SAMPLES}`);
+      return out;
+    }
+    if (raw.samples.length !== list.length) incomplete('journey', `${side} has incomplete samples or inconsistent scenario steps`);
   }
   const labels = bs[0].steps.map((s) => s.step);
-  if (labels.join('\n') !== as[0].steps.map((s) => s.step).join('\n'))
-    return skipped(`the scenario steps differ (${labels.join(' → ')} vs ${as[0].steps.map((s) => s.step).join(' → ')})`);
-  const out = { status: 'same', steps: labels.length, samples: { before: bs.length, after: as.length }, differences: [], ignored: [], notes: [] };
-  let checked = 0;
+  const other = as[0].steps.map((s) => s.step);
+  if (labels.length !== other.length || labels.some((label, i) => label !== other[i])) {
+    incomplete('journey', `the scenario steps differ (${labels.join(' → ')} vs ${other.join(' → ')})`);
+    return out;
+  }
+  out.steps = labels.length;
   labels.forEach((label, k) => {
     const b = bs.map((s) => s.steps[k]), a = as.map((s) => s.steps[k]);
-    const bad = [...b, ...a].find((s) => !usable(s));
-    if (bad) { out.notes.push(`after ${label}: not checked, a snapshot could not be taken (${bad.error || 'incomplete'}).`); return; }
-    checked++;
+    const all = [...b, ...a];
+    if (all.some((s) => s.masked > 0)) out.maskedSteps.push(label);
+    const bad = all.find((s) => !usable(s));
+    if (bad) { incomplete(label, `snapshot missing (${bad.error || 'incomplete'})`); return; }
+    out.checkedSteps++;
     const d = diffStep(label, b, a);
-    // Said with the difference, not instead of it: a page that never settles is still compared.
-    const unsettled = [...b, ...a].find((s) => s.settled === false);
-    if (unsettled && d.differences.length) out.notes.push(`after ${label}: the page had not settled when it was captured (${unsettled.unsettled || 'still changing'}); if the difference above is a render that was still on its way, wait for its result in the scenario.`);
-    if ([...b, ...a].some((s) => s.truncated)) out.notes.push(`after ${label}: more than ${LIMITS.maxItems} visible texts or ${LIMITS.maxControls} controls; the rest was not compared.`);
-    out.differences.push(...d.differences); out.ignored.push(...d.ignored); out.notes.push(...d.notes);
+    const unsettled = all.find((s) => s.settled === false);
+    if (unsettled) incomplete(label, `the page had not settled when it was captured (${unsettled.unsettled || 'still changing'})`);
+    if (all.some((s) => s.truncated)) incomplete(label, `snapshot truncated at ${LIMITS.maxItems} texts or ${LIMITS.maxControls} controls`);
+    out.differences.push(...d.differences); out.ignored.push(...d.ignored); out.uncertain.push(...d.uncertain);
   });
-  if (!checked) return { ...skipped('no step could be captured on both sides'), notes: out.notes };
-  out.checkedSteps = checked;
   if (out.differences.length) out.status = 'changed';
+  else if (!out.uncertain.length) out.status = 'same';
   return out;
 }
 

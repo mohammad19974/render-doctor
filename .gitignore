@@ -1,5 +1,5 @@
 node_modules/
-.react-perf/
-!evals/**/fixture/.react-perf/
+.render-doctor/
+!evals/**/fixture/.render-doctor/
 evals/results/
 .DS_Store

@@ -4,7 +4,7 @@ description: Finds and fixes React performance problems using real runtime measu
 license: MIT
 compatibility: Node 20+, Google Chrome or Chromium, a React 17–19 app runnable in development mode.
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
 ---
 
 # React performance fix (measure → diagnose → fix → prove)
@@ -28,13 +28,15 @@ Chrome is found automatically (`channel: chrome`); otherwise pass `--chrome <pat
 
 ```bash
 node "$SCRIPTS/detect-env.mjs"                      # React version, framework, dev URL, running servers, workspaces, checks
-node "$SCRIPTS/session.mjs" start                   # creates .react-perf/, .react-perf/.gitignore, and ACTIVE (skip for profile-only audits)
+node "$SCRIPTS/session.mjs" start                   # creates .render-doctor/, .render-doctor/.gitignore, and ACTIVE (skip for profile-only audits)
 ```
 
 Read the `!` notes it prints (monorepo workspaces → re-run with `--cwd <app-workspace>`, running
 local servers, old React versions, uncommitted files). Note the project's `typecheck` / `lint` /
-`test` scripts: you must run them after each edit. `.react-perf/.gitignore` is created automatically
-so reports, traces and auth state stay untracked in git.
+`test` scripts: you must run them after each edit. `.render-doctor/.gitignore` is created automatically
+so reports, traces and auth state stay untracked in git. Started in a sub-folder of a git repository,
+`session.mjs start` also leaves `.render-doctor/ACTIVE-APP` at the repository root, which the hooks follow
+when Claude works from the root; `end` removes it.
 
 The app must run in **development mode** (render timings need a dev or `react-dom/profiling` build).
 If `detect-env`'s dev URL (or a reported running local server) already responds (`curl -sf <url>`),
@@ -43,27 +45,27 @@ a production URL you can still measure render **counts and reasons**, not timing
 
 ## 1b. Auth (if the app requires login)
 
-Capture a logged-in storage state **once** (never commit auth files; `.react-perf/.gitignore` keeps
+Capture a logged-in storage state **once** (never commit auth files; `.render-doctor/.gitignore` keeps
 them untracked, or save outside the repo):
 
 ```bash
-node "$SCRIPTS/probe.mjs" --url http://localhost:3000/login --save-auth .react-perf/auth.json
+node "$SCRIPTS/probe.mjs" --url http://localhost:3000/login --save-auth .render-doctor/auth.json
 ```
 
-Pass `--storage-state .react-perf/auth.json` to `probe.mjs` and `measure.mjs` below.
+Pass `--storage-state .render-doctor/auth.json` to `probe.mjs` and `measure.mjs` below.
 
 ## 2. Write the scenario (the most important step)
 
 Need routes, entity IDs or visible button/tab names before writing the scenario? Inspect the live page:
 
 ```bash
-node "$SCRIPTS/probe.mjs" --url http://localhost:3000 --path / --storage-state .react-perf/auth.json --link-match "/builder/"
+node "$SCRIPTS/probe.mjs" --url http://localhost:3000 --path / --storage-state .render-doctor/auth.json --link-match "/builder/"
 ```
 
 Reproduce exactly the interaction the user says is slow. A scenario is an ES module:
 
 ```js
-// .react-perf/scenario.mjs
+// .render-doctor/scenario.mjs
 export const path = '/editor';                       // optional, appended to --url
 export default async function ({ page, step, check }) {
   await page.waitForSelector('[data-testid=editor]');
@@ -87,7 +89,7 @@ export default async function ({ page, step, check }) {
   `page.goto`, `page.reload`): the run fails, because the recorder lives in the document. Log in
   and open the page before the first `step()`; inside the journey use the app's own links.
 - Validate selectors quickly before running 5 throttled runs:
-  `node "$SCRIPTS/measure.mjs" --url http://localhost:3000 --scenario .react-perf/scenario.mjs --dry-run`
+  `node "$SCRIPTS/measure.mjs" --url http://localhost:3000 --scenario .render-doctor/scenario.mjs --dry-run`
   (runs once unthrottled and reports the exact failing `step()` label and selector tip).
 - **Dynamic routes / entity IDs:** ask the user for a URL, discover one with `probe.mjs --link-match`,
   or navigate from the list/home page **before** calling `step(...)` (setup stays in `load`).
@@ -98,15 +100,17 @@ export default async function ({ page, step, check }) {
 ## 3. Measure the baseline
 
 ```bash
-node "$SCRIPTS/measure.mjs" --url http://localhost:5173 --scenario .react-perf/scenario.mjs \
-  --runs 5 --cpu 4 --out .react-perf/before.json --label before
-  # add --storage-state .react-perf/auth.json when the app requires login
+node "$SCRIPTS/measure.mjs" --url http://localhost:5173 --scenario .render-doctor/scenario.mjs \
+  --runs 5 --cpu 4 --out .render-doctor/before.json --label before
+  # add --storage-state .render-doctor/auth.json when the app requires login
 ```
 
-- **The app calls a backend?** Add `--record-har .react-perf/api.har` to this first measurement, and
-  `--har .react-perf/api.har` to every later one. The fetch/XHR responses are recorded once and replayed
+- **The app calls a backend?** Add `--record-har .render-doctor/api.har` to this first measurement, and
+  `--har .render-doctor/api.har` to every later one. The fetch/XHR responses are recorded once and replayed
   in every run, so backend latency and changing data stop adding noise (code is never replayed).
-  Read the warning about requests that still went to the live backend.
+  Read the warning about requests that still went to the live backend. The HAR holds the API
+  responses (user data, tokens in response bodies): keep it in `.render-doctor/` (written mode 0600,
+  request bodies stored only as a SHA-256), and commit one only when it was recorded against test data.
 - **Running from a monorepo root?** Pass `--app-dir <app folder>` (or run from the app folder).
 - `--runs 5` (minimum 4) so the gate can reach significance. `--cpu 4` emulates a mid-range laptop.
   `measure.mjs` prints per-run and total elapsed time so you can plan your re-run budget.
@@ -115,10 +119,11 @@ node "$SCRIPTS/measure.mjs" --url http://localhost:5173 --scenario .react-perf/s
   that work is in `load`. It waits 5 s × `--cpu` (at least 10 s) for React's first commit; a warning
   that React rendered nothing in that time means a late hydration ended up inside a step: raise
   `--ready-timeout <ms>` (or pass `--ready-timeout 0` when the scenario itself mounts React).
-- Besides the measured runs there is the warm-up and one extra run at the end. In those two,
+- By default, besides the measured runs there is the warm-up and one extra run at the end. In those two,
   `measure.mjs` records what the user sees at the end of every step (visible text and its styles,
   form state, focus, URL), after the page has settled; `compare.mjs` uses it in section 6. The
-  measured runs are untouched by it.
+  measured runs are untouched by it. For intermittent outcomes, `--behavior-samples 4` takes
+  at least four unmeasured samples per step. Use the same setting on both sides.
 - Read the **WARNINGS** lines. Production build, zero commits, no interactions recorded, noisy metrics
   or page errors must be fixed before continuing. A warning about renders without a source location
   or about React's element-stack limit cannot be fixed: it tells you which numbers to trust (render
@@ -128,13 +133,13 @@ node "$SCRIPTS/measure.mjs" --url http://localhost:5173 --scenario .react-perf/s
   step's time went: your code, React, libraries, browser work (style/layout/paint), GC, and the
   heaviest functions by original file:line, with library and built-in time traced back to the
   function of yours that called it. `measure.mjs` suggests it when INP or long frames reach 200 ms.
-- Add `--trace .react-perf/trace.json` when a human needs a Chrome trace (DevTools Performance panel or Chrome DevTools MCP); nothing in this skill reads it. It is recorded in one more extra run, so tracing never slows a measured one.
+- Add `--trace .render-doctor/trace.json` when a human needs a Chrome trace (DevTools Performance panel or Chrome DevTools MCP); nothing in this skill reads it. It is recorded in one more extra run, so tracing never slows a measured one.
 
 ## 4. Diagnose
 
 ```bash
-node "$SCRIPTS/diagnose.mjs" .react-perf/before.json --top 10   # --compact for 1-line table; --app-only to hide [third-party]
-node "$SCRIPTS/diagnose.mjs" .react-perf/before.json --step <step>   # only the slow step of the journey
+node "$SCRIPTS/diagnose.mjs" .render-doctor/before.json --top 10   # --compact for 1-line table; --app-only to hide [third-party]
+node "$SCRIPTS/diagnose.mjs" .render-doctor/before.json --step <step>   # only the slow step of the journey
 ```
 
 The output starts with the **RENDER REPORT**. Read it first; it tells you where to look:
@@ -227,24 +232,26 @@ React Hooks / React Compiler rules. Lint hits are leads; only runtime evidence j
 ## 6. Prove it
 
 ```bash
-node "$SCRIPTS/measure.mjs" --url <same> --scenario .react-perf/scenario.mjs --runs 5 --cpu 4 \
-  --out .react-perf/after.json --label after --expect-diff .react-perf/before.json
-  # plus --har .react-perf/api.har when the baseline used --record-har
-node "$SCRIPTS/compare.mjs" .react-perf/before.json .react-perf/after.json
+node "$SCRIPTS/measure.mjs" --url <same> --scenario .render-doctor/scenario.mjs --runs 5 --cpu 4 \
+  --out .render-doctor/after.json --label after --expect-diff .render-doctor/before.json
+  # plus --har .render-doctor/api.har when the baseline used --record-har
+node "$SCRIPTS/compare.mjs" .render-doctor/before.json .render-doctor/after.json
 ```
 
 `--expect-diff` stops after the warm-up run with `SAME CODE` (exit 1, nothing measured) when the page
 still runs the baseline's code: the dev server has not picked up your edit. Check its log and measure again.
+For a local, expandable report, add `--html .render-doctor/report.html` to `compare.mjs`.
+Keep it private like the JSON reports: it can show data from the page.
 
 The gate uses the **interaction** metrics (everything after the initial load) as primary, so mount cost
 does not hide or fake a win; totals are secondary, plus a per-step and per-component table.
 
 | Verdict | Exit | Do this |
 |---|---|---|
-| `IMPROVED` | 0 | Keep the change. `cp .react-perf/after.json .react-perf/before.json` — it is the new baseline (the first time, keep the original: `cp .react-perf/before.json .react-perf/first.json`, for the final report). |
+| `IMPROVED` | 0 | Keep the change. `cp .render-doctor/after.json .render-doctor/before.json` — it is the new baseline (the first time, keep the original: `cp .render-doctor/before.json .render-doctor/first.json`, for the final report). |
 | `NO-CHANGE` | 1 | Revert the change (speculative memoization is clutter) and re-read the evidence. If the warning says only browser timings moved, within their noise, and the fix targets INP itself (F8–F10), follow it (`--trust-timings` on a careful back-to-back measurement). |
 | `REGRESSED` | 1 | Revert immediately. |
-| `INCONCLUSIVE` | 1 | A metric that can carry the verdict moved but not significantly: re-measure BOTH sides with `--runs 10`. Or a browser timing moved far beyond its noise (50%+) with no render or React-time change: do what the warning says. |
+| `INCONCLUSIVE` | 1 | For uncertain visible behavior, fix the named snapshot or flaky step first (see below). For a non-significant metric change, re-measure BOTH sides with `--runs 10`. For a large browser-only move, follow the warning. |
 | `BEHAVIOR-CHANGED` | 1 | The change alters what the user sees, whatever the numbers say (they are printed too). Each `✗` line names the step and the difference (`after toggle-theme: 27 visible texts: color rgb(238, 238, 238) → rgb(17, 17, 17)`). Fix the change so the output is the same again, or revert it; re-measure. Measuring again without changing the code cannot help. |
 | `INVALID` | 1 | Page errors, a setup mismatch (scenario, CPU, URL, viewport, build), a broken measurement (nothing rendered), or an after run that was served the same code as before (the dev server missed your edit: check its log, wait, re-measure). Fix the cause, re-measure. Re-measure once first if it may be an HMR race. |
 
@@ -254,15 +261,25 @@ does not hide or fake a win; totals are secondary, plus a per-step and per-compo
 **Visible behavior.** The `Visible behavior:` line says what was compared: at the end of every step,
 the visible text in the viewport with its color, background, font and decoration, form values and
 checked / selected / expanded state, the focused element and the URL. Structure is not compared, so
-wrappers, CSS variables, moved state and a virtualized list do not trip it; content that differs
-between two runs of the same code (a clock, a random id, an animation) is left out and named in a
-warning. A `BEHAVIOR-CHANGED` verdict is a bug in your change until shown otherwise: read the `✗`
+wrappers, CSS variables, moved state and a virtualized list do not trip it. Only fields that vary
+at the same position on **both** sides are ignored automatically, with a warning. Fixed times
+are data. One-sided instability, missing, unsettled or truncated snapshots block `IMPROVED`.
+Read each `?` line, check the result with `check.text` or `check.visible`, stabilize the data,
+then measure both sides again. For a known live clock only, declare `dynamicText` before the
+baseline (see [scenarios](references/scenarios.md)); never mask an outcome you need to verify.
+
+A `BEHAVIOR-CHANGED` verdict is a bug in your change until shown otherwise: read the `✗`
 lines, open the step in the app, repair or revert. Only when the visible change is the point (the
 user asked for it, or the fix repairs a visible defect such as focus lost on every keystroke, F12/F13)
-run `compare.mjs` again with `--allow-behavior-change`: the verdict is then the performance verdict,
+run `compare.mjs` again with `--allow-behavior-change`: this accepts known differences, not uncertainty;
 the differences stay in `verdict.json`, and you must list them in your report (the Stop hook shows
 them to the user as well). `Visible-behavior check skipped` (a report from an older version) means
 nothing checked it: verify the changed UI yourself.
+
+More renders than before are a regression unless the avoidable renders (`avoidableRenders`) did not
+rise and the rise is made of renders judged needed (`judgedRenders`, inside the journey). A feature
+that adds needed renders reads `+ … more, all needed` and is `NO-CHANGE`, or `REGRESSED` only if
+React render time rose 10% or more.
 
 The `Evidence:` line says what the verdict rests on, strongest first:
 - **render count**: exact per run; on a quiet scenario the same in every run. Most re-render fixes are proven this way.
@@ -298,15 +315,17 @@ Give the user a short table: metric before → after (render score, `interaction
 `interactionSelfMs` = React render ms, `inpMs`, `interactionLoafMs` = long-frame blocking) from the
 first baseline to the final code, with the verdict and its `Evidence:` line, the `Visible behavior:`
 line (and every visible difference you accepted with `--allow-behavior-change`), the list of changes (file:line, what, why, which finding), checks you ran, and any remaining
-findings you chose not to fix. Then run `node "$SCRIPTS/session.mjs" end` to clear `.react-perf/ACTIVE`
+findings you chose not to fix. Then run `node "$SCRIPTS/session.mjs" end` to clear `.render-doctor/ACTIVE`
 (the scripts work without a session; `ACTIVE` only arms the Claude Code hooks).
-(`.react-perf/.gitignore` is created automatically so artifacts stay untracked.)
+(`.render-doctor/.gitignore` is created automatically so artifacts stay untracked.)
 
 ## Rules
 
 - Same scenario, same `--cpu`, same build mode, same API data (both sides with the same `--har` file, or
   both live) for before and after — compare.mjs enforces it.
-- Never claim an improvement without a `compare.mjs` verdict measured after your last edit.
+- Never claim an improvement without a `compare.mjs` verdict measured after your last edit. The Stop
+  hook also hashes the project's source files (`codeState` in the reports): a change made through the
+  shell, a formatter or git, which no edit hook sees, voids the proof as well.
 - Never pass `--allow-behavior-change` to get past a `BEHAVIOR-CHANGED` verdict you did not intend:
   it is for a visible change the user wants, and it is reported to them.
 - Never measure while other heavy processes run (tests, builds); it adds noise. Measure before and

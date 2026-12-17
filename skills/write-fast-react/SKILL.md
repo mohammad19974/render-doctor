@@ -4,7 +4,7 @@ description: Writes and reviews React code that renders efficiently from the fir
 license: MIT
 compatibility: Node 20+ for the optional checks. Applies to React 17–19, with or without React Compiler.
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
 ---
 
 # Writing performant React

@@ -55,20 +55,31 @@ It is the same engine the `fix-rerenders` skill uses (`measure.mjs`, `diagnose.m
    jobs:
      render-doctor:
        runs-on: ubuntu-latest
-       timeout-minutes: 20
+       timeout-minutes: 35
        steps:
          - uses: actions/checkout@v4
-         - uses: <owner>/render-doctor@v1
+           with:
+             persist-credentials: false # the PR's code must not find the job token in .git/config
+             fetch-depth: 0             # the base is then in the clone and nothing is fetched
+         - uses: mohammad19974/render-doctor@v1
            with:
              node-version: 22
              start: npm run dev
              url: http://localhost:5173
              scenario: perf/search.mjs
+             install-timeout: '300'
+             start-timeout: '120'
+             measure-timeout: '420'
    ```
 
 That is all: the action installs its own engine, uses the Chrome that is on the runner, checks
 the base out next to the pull request, and measures both. Keep the default checkout (the merge of
 the PR into its base): the comparison is then exactly "with and without this PR".
+
+Set `timeout-minutes` above twice the sum of the three timeouts (one install, one server start and
+one measurement per side), plus the setup steps: here 2 × 840 s = 28 minutes. With the defaults
+(600 + 120 + 1200 s) the two sides can take about 64 minutes, so a job limit of 20 minutes ends the
+job before the action's own timeout fires, and no summary or comment is written.
 
 `start` must serve a fixed address (`vite --port 5173 --strictPort`): base and head are served at
 the same URL, one after the other.
@@ -130,7 +141,7 @@ runner.
 | `comment` | `true` | Post and update the pull-request comment. Needs `pull-requests: write`. |
 | `fail-on` | `regressed,behavior-changed` | Outcomes that fail the job: `regressed`, `behavior-changed`, `invalid`, `inconclusive`, `no-change`, or `none`. |
 | `node-version` | | Node.js to set up (20 or newer). Empty: the Node already on the runner. |
-| `token` | `github.token` | Token for the comment. |
+| `token` | `github.token` | Token for the comment. Only the step that posts the comment gets it as an input; the measuring step does not (see [Forks and permissions](#forks-and-permissions) for what that does and does not protect). |
 | `id` | scenario file name | Name of the check when a workflow runs several: one comment and one artifact per id. |
 | `artifact` | `true` | Upload the reports as a workflow artifact. |
 | `artifact-name` | `render-doctor-<id>` | Name of that artifact. |
@@ -139,9 +150,15 @@ runner.
 | `measure-timeout` | `1200` | Seconds one side's measurement may take. |
 | `measure-args` | | Extra arguments for `measure.mjs`, e.g. `--ready-timeout 30000`. |
 | `compare-args` | | Extra arguments for `compare.mjs`, e.g. `--min-effect 10`. |
+| `allow-fork-code` | `false` | On `pull_request_target`, measure a pull request from a fork anyway. See [Forks and permissions](#forks-and-permissions). |
 
 `install` and `start` see three variables: `RENDER_DOCTOR_SIDE` (`base` or `head`),
 `RENDER_DOCTOR_BASE_DIR` and `RENDER_DOCTOR_HEAD_DIR` (the two working directories).
+
+Everything started from the pull request (install, dev server, the measurement with the scenario)
+gets the job's environment without `INPUT_*`, `ACTIONS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_ENV`,
+`GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`, so that code cannot act as
+the workflow. The `env:` values the workflow sets itself stay, because an app may need them to start.
 
 ## Outputs
 
@@ -158,7 +175,7 @@ runner.
 
 ```yaml
       - id: perf
-        uses: <owner>/render-doctor@v1
+        uses: mohammad19974/render-doctor@v1
         with: { start: npm run dev, url: 'http://localhost:5173', scenario: perf/search.mjs, fail-on: none }
       - if: steps.perf.outputs.verdict == 'regressed'
         run: echo "${{ steps.perf.outputs.new-findings }} findings introduced"
@@ -172,11 +189,15 @@ runner.
 | `no-change` | Nothing that can carry a verdict moved enough (render counts 5%, React render time 10% beyond drift). | no |
 | `regressed` | A carrying metric got significantly worse. | **yes** |
 | `behavior-changed` | The page shows something else at the end of a step. Outranks every number. | **yes** |
-| `inconclusive` | Something moved visibly without proof. Re-run, or raise `runs`. | no |
+| `inconclusive` | An apparent win has uncertain visible behavior, or the metrics lack proof. Resolve the named step before raising `runs`. | no |
 | `invalid` | The two sides cannot be compared: the page threw an error, a side recorded nothing, the setup differs. | no |
 | `same-code` | The browser received byte-identical code from base and head: the PR does not touch this page. Head is not measured; no comment is posted (an earlier one is corrected). | no |
 | `error` | The check could not run: install, dev server or scenario failed, on the side named. | **always** |
 
+- **Uncertain visible behavior.** One-sided variation (such as a save that sometimes fails) or
+  incomplete snapshots can prevent an `improved` verdict. `--allow-behavior-change` does not
+  override uncertainty. Set `fail-on: regressed,behavior-changed,inconclusive` to also block
+  inconclusive results, including those caused by timing noise.
 - **`behavior-changed` on purpose.** A PR that is meant to change what the journey shows fails this
   check, correctly: it says what changed. Either merge with the failure acknowledged, or pass
   `compare-args: --allow-behavior-change` for that PR (the differences are still listed).
@@ -242,8 +263,47 @@ in the artifact, and the verdict still passes or fails the job.
 
 Do not switch the workflow to `pull_request_target` to get a comment: this check installs and runs
 the pull request's code, and `pull_request_target` would hand that code a token with write access
-and your secrets. If fork PRs need a comment, post it from a second workflow that never runs PR
-code (`on: workflow_run`, download the artifact, send `summary.md` with `comment.mjs`).
+and your secrets. The action refuses a `pull_request_target` run for a pull request from a fork
+unless `allow-fork-code: 'true'` is set; set it only when every such pull request is reviewed
+before the workflow runs. If fork PRs need a comment, post it from a second workflow that never runs PR
+code (`on: workflow_run`, download the artifact, send `summary.md` with `comment.mjs`). Take the pull
+request number from the trusted event, never from the artifact (for a fork, `workflow_run.pull_requests`
+is empty: look the PR up by `workflow_run.head_sha` through the API), and treat the artifact's
+content as the PR's own: it was written in a job that ran the PR's code, so a comment posted from it
+says what that code wanted it to say (links, images, mentions included). To keep the escaping, render
+the comment again from `result.json` with `summary.mjs` instead of posting `summary.md` as it is.
+
+What the token split does and does not do. The measuring step has no `token` input, and the
+comment is posted by a separate step, "Post the PR comment", whose PR number comes from the event
+(`github.event.pull_request.number`), not from the measuring step's outputs. That keeps the token
+out of the measuring step's environment; the action warns when `GITHUB_TOKEN` or `GH_TOKEN` is set
+in the environment of that step anyway (set it only on the steps that need it, not at job or
+workflow level). It does not make the job safe against the code it runs: pull request code that
+runs on the runner can still tamper with the later steps of the same job (the runner's environment
+and path files, the action's own files, the summary file). The protection that holds is that a
+fork's pull request runs on `pull_request` with a read-only token, and that `pull_request_target`
+with fork code is refused unless `allow-fork-code` is set. If you pass a token with write access
+(a personal access token) or set `allow-fork-code`, post the comment from a separate job that only
+downloads the uploaded artifact, as described above: that keeps the token away from the PR's code,
+though not the comment's content.
+
+`issue_comment` and `workflow_run` runs get a warning annotation: they have write access and
+secrets, and what is checked out in them is the workflow's responsibility.
+
+The comment is edited only when it starts with the hidden marker and was written by the token's own
+account (the login `GET /user` returns). For `GITHUB_TOKEN` or an app token, which get 401 or 403
+there, it must be a comment by a bot; any other GitHub error on that call is reported as a failure
+instead of posting a second comment. A comment that merely quotes the marker is never overwritten.
+
+Text that comes from the pull request or its page (page errors, visible texts, step and component
+names, warnings, finding causes, fix ids and scopes, cost text, reasons for a skipped check) is
+escaped in the summary and the comment: no links, images, HTML, emphasis or `@mentions`. Bare URLs
+(`http(s)://`, `www.`) and issue references (`#123`, `owner/repo#1`) are broken with an invisible
+word joiner, so they neither link nor create backlinks; hints keep their code spans. Log tails are
+fenced so they cannot close the block. The output of the pull request's commands (install, server,
+measurement) and the failed step's log tail are echoed into the job log with a zero-width space
+before any `::` at the start of a line, so they cannot issue workflow commands (annotations,
+`::add-mask::`, `::stop-commands::`). The `evidence` output and the annotations are plain text.
 
 ## Recipes
 
@@ -264,13 +324,19 @@ and pass it; it is used for both sides:
 ```yaml
       - run: node scripts/login-for-ci.mjs > "$RUNNER_TEMP/auth.json"   # your own script
         env: { E2E_USER: '${{ secrets.E2E_USER }}', E2E_PASSWORD: '${{ secrets.E2E_PASSWORD }}' }
-      - uses: <owner>/render-doctor@v1
+      - uses: mohammad19974/render-doctor@v1
         with: { storage-state: '${{ runner.temp }}/auth.json', start: npm run dev, url: 'http://localhost:5173', scenario: perf/inbox.mjs }
 ```
 
-**Frozen API.** Record once locally (`measure.mjs --record-har perf/api.har`), check that the file
-holds no private data, commit it and pass `har: perf/api.har`. Both sides replay it. Record again
-when the app's requests change.
+**Frozen API.** Record once against test data or a seeded backend (`measure.mjs --record-har
+perf/api.har`), commit it and pass `har: perf/api.har`. Both sides replay it. Record again when the
+app's requests change. A HAR holds the API responses (user data, tokens in response bodies), so never
+commit one recorded with a real account or real user data. Request bodies are stored only as a
+SHA-256 and the file is written readable by its owner only; `measure.mjs` warns when it is not
+inside `.render-doctor/` (judged by its real path). The file still keeps query strings as recorded
+(tokens in URLs, OAuth codes, signed URLs), the response bodies, and a request body as a SHA-256,
+which can confirm a guessed body (a login form with a weak password). A HAR recorded with real
+credentials stays private.
 
 **Several journeys.** One job per scenario; each gets its own comment and artifact:
 
@@ -281,7 +347,7 @@ when the app's requests change.
         scenario: [perf/search.mjs, perf/checkout.mjs]
     steps:
       - uses: actions/checkout@v4
-      - uses: <owner>/render-doctor@v1
+      - uses: mohammad19974/render-doctor@v1
         with: { node-version: 22, start: npm run dev, url: 'http://localhost:5173', scenario: '${{ matrix.scenario }}' }
 ```
 
@@ -305,14 +371,14 @@ node skills/fix-rerenders/scripts/ci/pr-check.mjs --base-dir ../app-main --head-
 
 Exit code: 0 = passed, 1 = the outcome is in `--fail-on`, 2 = usage error, 3 = the check could
 not run. It writes `summary.md` and `result.json` (and every report) to `--out-dir`
-(`.react-perf/pr-check` by default); `--help` lists the options. For another CI system, print
+(`.render-doctor/pr-check` by default); `--help` lists the options. For another CI system, print
 `summary.md` where it shows results; `ci/comment.mjs` posts it to a GitHub pull request
 (`GITHUB_TOKEN=… node ci/comment.mjs --repo owner/name --pr 123 --body-file summary.md`).
 
 ## How it works
 
-1. The base commit is fetched alone (a shallow checkout is enough) and checked out into a
-   temporary git worktree. The checkout under test is not touched.
+1. The base commit is checked out into a temporary git worktree; it is fetched alone (a shallow
+   checkout is enough) only when it is not in the clone, which `fetch-depth: 0` avoids. The checkout under test is not touched.
 2. `install` runs in both checkouts, so nothing slow sits between the two measurements.
 3. For base, then head: `start` in its own process group, wait until `url` answers (an address
    that already answers is refused: it would be measured instead), `measure.mjs` with the

@@ -109,14 +109,14 @@ at the last user input stops React 18 from reporting a hover update rendered aft
 (a false positive the React 18 selftest caught).
 React's marks exist only in 19.2+ development builds, so they are a cross-check, not the source.
 
-## ADR-10: Hooks are opt-in per session and never trust `.react-perf/` blindly
+## ADR-10: Hooks are opt-in per session and never trust `.render-doctor/` blindly
 
-**Decision.** Hooks act only while `.react-perf/ACTIVE` exists, never follow a symlinked
-`.react-perf/`, write state atomically, block a stop at most once in a row, and only run an ESLint
+**Decision.** Hooks act only while `.render-doctor/ACTIVE` exists, never follow a symlinked
+`.render-doctor/`, write state atomically, block a stop at most once in a row, and only run an ESLint
 found inside the project.
 
 **Why.** The hooks run on every edit and every stop in every project where the plugin is installed.
-Outside a perf session they must be invisible. `.react-perf/` can arrive with a cloned repository, so
+Outside a perf session they must be invisible. `.render-doctor/` can arrive with a cloned repository, so
 it is treated as untrusted input. A stop hook that can block forever traps the user; one that is
 bypassed silently hides unproven work, hence the `systemMessage` on the second stop.
 
@@ -141,7 +141,7 @@ because the eval sandbox has no browser; the end-to-end half is covered by `self
 ## ADR-13: Dependencies install into the skill folder, not `${CLAUDE_PLUGIN_DATA}`
 
 **Decision.** `npm install --prefix "$SCRIPTS"` installs `playwright-core` and `source-map-js` next
-to the scripts. Session state (baselines, verdicts) lives in the project's `.react-perf/`.
+to the scripts. Session state (baselines, verdicts) lives in the project's `.render-doctor/`.
 
 **Alternative.** The plan's `${CLAUDE_PLUGIN_DATA}`, which survives plugin updates.
 

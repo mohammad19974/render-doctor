@@ -300,3 +300,133 @@ test('a class with getDerivedStateFromProps gets a new state object every render
   const p = mount({ tag: CLASS, type: Plain, state: { open: false } });
   assert.equal(stateChanged(update(p, { state: { open: false } }), false), true); // setState({ open: false }): its own update
 });
+
+// ---------- B2b: a same-code closure is "identity" only when it is known to be made during render ----------
+// Verdicts are cached per function, so every test makes its own pair.
+const closures = () => { const mk = () => () => 1; return [mk(), mk()]; };
+
+test('fnVerdict: a function created during render in an owner that does not hold it is identity (baseline)', () => {
+  const [a, b] = closures();
+  assert.equal(fnVerdict(a, b, mount({ hooks: [useState(0)] })), 'identity');
+});
+
+test('fnVerdict: an owner with React Compiler\'s memo cache cannot be judged: unknown', () => {
+  const [a, b] = closures();
+  const owner = mount({ hooks: [useState(0)] });
+  owner.updateQueue = { memoCache: { data: [], index: 0 } };
+  assert.equal(fnVerdict(a, b, owner), 'unknown');
+});
+
+test('fnVerdict: no owner to look at is unknown', () => {
+  const [a, b] = closures();
+  assert.equal(fnVerdict(a, b, null), 'unknown');
+});
+
+test('fnVerdict: a function received as a prop by a component with no owner is unknown', () => {
+  const [a, b] = closures();
+  const start = mount({ tag: SIMPLE_MEMO, props: { onSave: b } });
+  assert.equal(start._debugOwner, null);
+  assert.equal(fnVerdict(a, b, start), 'unknown');
+});
+
+test('fnVerdict: a function that is the owner\'s context value, or a property of it, is unknown', () => {
+  const Ctx = { displayName: 'Ctx' };
+  const [a, b] = closures();
+  const owner = mount({ hooks: [useState(0)] });
+  owner.dependencies = { firstContext: { context: Ctx, memoizedValue: { onSave: b }, next: null } };
+  assert.equal(fnVerdict(a, b, owner), 'unknown');
+  const [c, d] = closures();
+  const direct = mount({ hooks: [useState(0)] });
+  direct.dependencies = { firstContext: { context: Ctx, memoizedValue: d, next: null } };
+  assert.equal(fnVerdict(c, d, direct), 'unknown');
+});
+
+test('fnVerdict: a function held by a state hook of the owner, directly or as a property, is unknown', () => {
+  const [a, b] = closures();
+  const direct = mount({ hooks: [{ memoizedState: b, queue: {} }] });
+  assert.equal(fnVerdict(a, b, direct), 'unknown');
+  const [c, d] = closures();
+  const nested = mount({ hooks: [{ memoizedState: { onSave: d }, queue: {} }] });
+  assert.equal(fnVerdict(c, d, nested), 'unknown');
+});
+
+test('diffProps: a new same-code handler on an element with no owner is unknown, not unstable', () => {
+  const [a, b] = closures();
+  const row = mount({ tag: SIMPLE_MEMO, props: { onClick: a, id: 1 } });
+  assert.equal(row._debugOwner, null);
+  const { p, bucket } = cause(update(row, { props: { onClick: b, id: 1 } }));
+  assert.ok(p.unknown.includes('onClick'), `unknown: ${JSON.stringify(p.unknown)}`);
+  assert.ok(!p.unstable.includes('onClick'), `unstable: ${JSON.stringify(p.unstable)}`);
+  assert.equal(bucket, 'unknown-props');
+});
+
+// ---------- a same-data remount that is a move to another parent is not an unstable key ----------
+import * as fibersModule from '../skills/fix-rerenders/scripts/collector/fibers.js';
+const reparented = (...args) => {
+  assert.equal(typeof fibersModule.reparented, 'function', 'fibers.js must export reparented');
+  return fibersModule.reparented(...args);
+};
+
+test('reparented: a card moved between two surviving columns is a move', () => {
+  const board = mount({});
+  const col1 = mount({ parent: board }), col2Then = mount({ parent: board });
+  const col2 = update(col2Then); // the column the card lands in re-rendered for it
+  const card = mount({ key: 'c1', parent: col2 });
+  assert.equal(reparented({ key: 'c1', parent: col1 }, card, new Set()), true);
+});
+
+test('reparented: a parent created in this commit is a wrapper that appeared, not a move (a remount)', () => {
+  const list = mount({});
+  const row = mount({ key: 'r1', parent: list });
+  const highlight = mount({ key: 'r1', parent: list }); // new: no alternate
+  const rowNow = mount({ key: 'r1', parent: highlight });
+  assert.equal(reparented({ key: 'r1', parent: list }, rowNow, new Set([row])), false);
+});
+
+test('reparented: an old parent that unmounted in the same commit is not a move (a wrapper whose type switched)', () => {
+  const board = mount({});
+  const col1 = mount({ parent: board }), col2 = mount({ parent: board });
+  const card = mount({ key: 'c1', parent: col2 });
+  assert.equal(reparented({ key: 'c1', parent: col1 }, card, new Set([col1])), false);
+  const col1Now = update(col1); // col1 is its alternate
+  assert.equal(reparented({ key: 'c1', parent: col1Now }, card, new Set([col1])), false);
+  assert.equal(reparented({ key: 'c1', parent: col1 }, card, new Set([col1Now])), false);
+});
+
+test('reparented: a different key, or no old key, is not a move', () => {
+  const board = mount({});
+  const col1 = mount({ parent: board }), col2 = mount({ parent: board });
+  const card = mount({ key: 'c1', parent: col2 });
+  assert.equal(reparented({ key: 'c2', parent: col1 }, card, new Set()), false);
+  assert.equal(reparented({ key: null, parent: col1 }, card, new Set()), false);
+  assert.equal(reparented({ key: null, parent: col1 }, mount({ key: null, parent: col2 }), new Set()), false);
+  assert.equal(reparented({ key: 'c1', parent: null }, card, new Set()), false);
+});
+
+test('reparented: the same parent (or its alternate) is a remount in place, not a move', () => {
+  const board = mount({});
+  const col1 = mount({ parent: board });
+  const col1Now = update(col1);
+  assert.equal(reparented({ key: 'c1', parent: col1 }, mount({ key: 'c1', parent: col1 }), new Set()), false);
+  assert.equal(reparented({ key: 'c1', parent: col1 }, mount({ key: 'c1', parent: col1Now }), new Set()), false);
+  assert.equal(reparented({ key: 'c1', parent: col1Now }, mount({ key: 'c1', parent: col1 }), new Set()), false);
+});
+
+test('reparented: when the unmounted fibers are unknown (null) it is never a move', () => {
+  const board = mount({});
+  const col1 = mount({ parent: board }), col2 = mount({ parent: board });
+  const card = mount({ key: 'c1', parent: col2 });
+  assert.equal(reparented({ key: 'c1', parent: col1 }, card, null), false);
+});
+
+test('reparented: for the inner fiber of a memo wrapper the key and the parent are the wrapper\'s', () => {
+  const board = mount({});
+  const col1 = mount({ parent: board }), col2 = update(mount({ parent: board }));
+  const wrapper = { tag: MEMO_WRAPPER, type: { $$typeof: Symbol.for('react.memo') }, key: 'c1', memoizedProps: {}, memoizedState: null, alternate: null, return: col2, child: null, _debugOwner: null };
+  const inner = mount({ tag: FORWARD_REF, key: null, parent: wrapper });
+  wrapper.child = inner;
+  assert.equal(reparented({ key: 'c1', parent: col1 }, inner, new Set()), true);
+  assert.equal(reparented({ key: 'c2', parent: col1 }, inner, new Set()), false); // the inner fiber's own key (null) is not used
+  assert.equal(reparented({ key: 'c1', parent: col2 }, inner, new Set()), false); // the wrapper's parent is the new parent
+  assert.equal(reparented({ key: null, parent: col1 }, inner, new Set()), false);
+});

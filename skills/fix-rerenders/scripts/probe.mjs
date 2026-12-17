@@ -3,8 +3,8 @@
 // authenticated Playwright storage state once for --storage-state (cookies, localStorage,
 // IndexedDB and sessionStorage: lib/auth.mjs).
 //
-//   node probe.mjs --url http://localhost:3000 --save-auth .react-perf/auth.json
-//   node probe.mjs --url http://localhost:3000 [--path /builder] [--storage-state .react-perf/auth.json] [--link-match "/builder/"]
+//   node probe.mjs --url http://localhost:3000 --save-auth .render-doctor/auth.json
+//   node probe.mjs --url http://localhost:3000 [--path /builder] [--storage-state .render-doctor/auth.json] [--link-match "/builder/"]
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -47,9 +47,9 @@ const args = parseArgs(process.argv.slice(2));
 if (args.help || !args.url) {
   console.log(`Usage:
   Save login session once:
-    node probe.mjs --url <login url> --save-auth .react-perf/auth.json [--wait-url "**/dashboard"]
+    node probe.mjs --url <login url> --save-auth .render-doctor/auth.json [--wait-url "**/dashboard"]
   Inspect links and visible controls (buttons, tabs, inputs) to write a scenario:
-    node probe.mjs --url <app url> [--path /route] [--storage-state .react-perf/auth.json]
+    node probe.mjs --url <app url> [--path /route] [--storage-state .render-doctor/auth.json]
       [--link-match <regex>] [--wait-selector <css>] [--wait-ms 5000]`);
   process.exit(args.help ? 0 : 2);
 }
@@ -138,7 +138,7 @@ try {
     console.log(`Saved login → ${out}: ${summary.cookies} cookie(s), ${summary.localStorage} localStorage, ${summary.sessionStorage} sessionStorage item(s), ${summary.indexedDB} IndexedDB database(s).`);
     for (const w of warnings) console.log(`! ${w}`);
     console.log(`Never commit this file; pass --storage-state "${args.saveAuth}" to measure.mjs.`);
-    if (basename(dirname(out)) !== '.react-perf') console.log(`! ${args.saveAuth} is outside .react-perf/ (which ignores itself in git): add it to .gitignore, it holds your session.`);
+    if (basename(dirname(out)) !== '.render-doctor') console.log(`! ${args.saveAuth} is outside .render-doctor/ (which ignores itself in git): add it to .gitignore, it holds your session.`);
     process.exit(0);
   }
 
@@ -166,7 +166,7 @@ try {
     const tid = c.testId ? ` [data-testid="${c.testId}"]` : '';
     console.log(`  ${c.role.padEnd(10)} ${c.name ? JSON.stringify(c.name) : '(unnamed)'}${tid}${dup}`);
   }
-  const login = await checkLanded(page, targetUrl, { hasAuth: Boolean(auth), file: args.storageState || '.react-perf/auth.json' });
+  const login = await checkLanded(page, targetUrl, { hasAuth: Boolean(auth), file: args.storageState || '.render-doctor/auth.json' });
   if (login) console.log(`! ${login.message}`);
   if (info.controls.length <= 2 && matchedLinks.length === 0) {
     console.log(`! Only ${info.controls.length} visible control(s) found — the page may not have finished rendering or may have redirected to login. Re-run with --wait-ms 10000 or --wait-selector "<css>".`);

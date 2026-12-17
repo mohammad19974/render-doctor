@@ -28,8 +28,8 @@ Measure real renders in Chrome · diagnose the root cause · fix one thing · pr
 <br>
 
 Ask a coding agent to "make this React page faster" and it usually wraps things in `useMemo`,
-`useCallback` and `memo`, then reports success without measuring anything. render-doctor replaces
-the guessing with a loop the agent cannot shortcut:
+`useCallback` and `memo`, then reports success without measuring anything. Render Doctor gives
+the agent a repeatable way to check its work:
 
 1. **Measure** the real interaction in Chrome: every component render, why it happened, what it cost.
 2. **Diagnose** root causes, ranked by milliseconds per run, each tied to a fix pattern.
@@ -55,10 +55,10 @@ skill support.
   collector loaded before `react-dom`.
 - **Named root causes.** Findings say `` `options` `` and `[pointer, setPointer]` with the source
   line, not "hook #2", and charge each cause with the renders it scheduled.
-- **A gate that cannot be gamed.** Exact Mann–Whitney U on interaction metrics, plus a check of what
-  the user sees: a faster page that shows something else is `BEHAVIOR-CHANGED`, not `IMPROVED`.
-- **Proof is enforced.** Plugin hooks record every source edit, and Claude cannot finish while the
-  last edit has no fresh `IMPROVED` verdict.
+- **A gate that checks what users see.** A stable difference is `BEHAVIOR-CHANGED`. If only the new
+  code sometimes shows "Failed" instead of "Saved", a performance win becomes `INCONCLUSIVE`.
+- **Proof reminders.** In an active session the plugin checks for a fresh `IMPROVED` verdict,
+  blocks the first unproven stop and warns the user if the agent stops again without proof.
 - **Works on real apps.** Next.js (Turbopack and webpack) and Vite dev servers, saved logins, and
   recorded API responses replayed in every run.
 - **Agent-agnostic.** The engine is plain CLI scripts: drive it by hand, or point any agent that
@@ -70,7 +70,7 @@ skill support.
 ## Quick start
 
 ```bash
-git clone <this-repo-url> render-doctor && cd render-doctor
+git clone https://github.com/mohammad19974/render-doctor.git render-doctor && cd render-doctor
 npm run setup                                         # engine + demo app dependencies
 claude plugin marketplace add "$PWD"
 claude plugin install render-doctor@render-doctor     # then restart Claude Code
@@ -95,6 +95,63 @@ Details: [Install locally](#install-locally-claude-code) · [Use it with Claude 
 
 Recorded before/after results on the demo app and on real apps:
 [case-studies.md](docs/case-studies.md).
+
+### Measure and diagnose in one command
+
+After `npm run setup`, start the demo with `npm run demo`. In a second terminal in this checkout:
+
+```bash
+npm run audit -- --url http://localhost:5173 --scenario examples/scenarios/demo-typing.mjs
+```
+
+Open **`.render-doctor/audit/report.html`** in a browser. It includes the measurement, render
+causes and suggested fixes. After editing the app, repeat with
+`--baseline .render-doctor/audit/report.json`. This keeps the original measurement and updates the
+same HTML file with the verdict, step charts, searchable component changes and metric evidence.
+The comparison exits 0 only for `IMPROVED`. If the browser still has the old code it stops early.
+
+For your own running app, run `node /path/to/render-doctor/skills/fix-rerenders/scripts/audit.mjs`
+from the app directory, with its URL and [scenario](skills/fix-rerenders/references/scenarios.md)
+(default `.render-doctor/scenario.mjs`). Use `--out-dir` for separate journeys. Already have two
+reports? Add `--html .render-doctor/report.html` to `compare.mjs`. Keep reports private: they can
+include page content. These are local commands; no npm package or hosted dashboard is required.
+
+### One interactive report for several journeys
+
+Keep separate audits in separate `--out-dir` folders. Combine their results without running
+Chrome again:
+
+```bash
+npm run report -- .render-doctor/search .render-doctor/checkout \
+  --label Search --label Checkout
+```
+
+Open **`.render-doctor/report.html`**. Switch cases, compare renders, React time or INP by
+step, expand a finding to read the recommended action, or print the selected case. Each verdict
+is independent. The HTML contains all of its controls and data; to move it, copy just that file.
+Keep the JSON files locally for repeat measurements and the proof hooks.
+
+- **Needs review** narrows the list to regressions, behavior changes, inconclusive results and
+  invalid comparisons. Search case names or choose a verdict, including from **Choose case** on
+  smaller screens. Use the arrow keys or Home/End inside a tab list. The URL fragment restores
+  the case and active view on reload without including names or search terms.
+- **Diagnosis** ranks the biggest sources of avoidable renders and shows a partial component
+  tree from the reported owner names. Ambiguous relationships are left unlinked. **Components**
+  sorts by the largest increase or decrease in renders; the sign is not a performance verdict.
+  **Evidence** shows the available confidence checks alongside the statistical results.
+- **Theme** follows the system unless overridden. **Compact** reduces spacing. Without
+  JavaScript the cases and their sections are readable in sequence.
+
+**State & API** groups changed state and store hooks, context-driven renders and fetch/XHR counts
+by step. Compare how many requests started, failed, remained open or finished in another step.
+The same evidence appears in `diagnose.mjs --step <name>`. The counters do not record URLs or
+bodies. They show activity in the same step, not which request or cache key caused a render,
+and they do not decide the performance verdict.
+
+You can also supply `verdict.json` and individual diagnosis files from `diagnose.mjs`. A diagnosis
+matching a verdict's input path and available metrics appears under **Before** or **After**.
+Unmatched diagnoses stand alone. Supply one `--label` per resulting case in order, or none.
+Raw measurements must be diagnosed first. Use `--out <file.html>` to change the destination.
 
 ## Result on the demo app
 
@@ -205,8 +262,9 @@ scenario.mjs ─► measure.mjs ─► report.json ─► diagnose.mjs ─► fi
 - It refuses a change that alters **what the user sees**. In runs that are not measured, the page is
   captured at the end of every step once React, the DOM and the network have settled: visible text
   with its styles, form and ARIA state, focus and URL. DOM structure is not compared (a wrapper
-  element is fine), and content that changes between runs of the same code (a clock, a random id) is
-  left out with a warning.
+  element is fine). A field that varies at the same position on both sides is left out with a
+  warning. A stable appointment time is compared like any other text. One-sided instability or
+  incomplete snapshots prevent a win. Use scenario checks for critical outcomes.
 - It works on real apps, not just the demo: the code fingerprint understands Next.js (Turbopack and
   webpack) and Vite dev servers and never refuses a Server Component edit, source locations are
   mapped through `webpack-internal://` frames, a saved login keeps IndexedDB and sessionStorage
@@ -223,7 +281,7 @@ You need Node 20+, Google Chrome (or Chromium) and Claude Code.
 **1. Get the repository and its engine**
 
 ```bash
-git clone <this-repo-url> render-doctor     # or use the folder you already have
+git clone https://github.com/mohammad19974/render-doctor.git render-doctor     # or use the folder you already have
 cd render-doctor
 npm run setup                               # the engine's two packages (playwright-core, source-map-js) and the demo app
 ```
@@ -276,7 +334,7 @@ claude plugin uninstall react-perf-agent@react-perf-agent
 claude plugin marketplace remove react-perf-agent
 ```
 
-Existing `.react-perf/` folders and reports keep working.
+Existing `.render-doctor/` folders and reports keep working.
 
 </details>
 
@@ -306,22 +364,22 @@ another build. If its two packages are missing, the skill's first step installs 
    | `/render-doctor:write-fast-react` | writing or reviewing React code so it renders efficiently |
 
 3. What Claude then does, in your project:
-   - creates `.react-perf/` (ignored by git) and writes a Playwright scenario of the slow interaction;
+   - creates `.render-doctor/` (ignored by git) and writes a Playwright scenario of the slow interaction;
    - measures a baseline in Chrome (five runs, 4× CPU throttle) and prints the render report and the
      findings;
    - fixes one finding, measures again and compares. Only `IMPROVED` keeps the change; anything else
      is reverted or re-measured;
    - repeats, then gives you a before → after table with the verdict and what it rests on.
-4. While a session is active, two hooks keep the proof honest: every source edit is recorded, and
-   Claude cannot finish while the last edit has no fresh `IMPROVED` verdict (it is stopped once,
-   then you are told the work is unproven). Outside a session the hooks do nothing.
+4. During an active session, the hooks track source edits and check for a fresh `IMPROVED` verdict.
+   They block one attempt to finish without proof and warn you on a second attempt. Outside a
+   session the hooks do nothing.
 
 If the app needs a login, save a signed-in session once, from your project folder. A browser
 window opens; sign in, then press Enter in the terminal:
 
 ```bash
 node /absolute/path/to/render-doctor/skills/fix-rerenders/scripts/probe.mjs \
-  --url http://localhost:3000/login --save-auth .react-perf/auth.json
+  --url http://localhost:3000/login --save-auth .render-doctor/auth.json
 ```
 
 Tell Claude the file exists; it passes it to every measurement. It is never committed.
@@ -342,16 +400,16 @@ auth, HAR replay, verdict table) is [docs/no-claude-code.md](docs/no-claude-code
 
 ```bash
 S=skills/fix-rerenders/scripts
-node $S/measure.mjs --url http://localhost:5173 --scenario .react-perf/scenario.mjs --runs 5 --cpu 4 --out .react-perf/before.json
-node $S/diagnose.mjs .react-perf/before.json            # render report + findings; --step <name> for one step
+node $S/measure.mjs --url http://localhost:5173 --scenario .render-doctor/scenario.mjs --runs 5 --cpu 4 --out .render-doctor/before.json
+node $S/diagnose.mjs .render-doctor/before.json            # render report + findings; --step <name> for one step
 # … edit …
-node $S/measure.mjs --url http://localhost:5173 --scenario .react-perf/scenario.mjs --runs 5 --cpu 4 --out .react-perf/after.json \
-  --expect-diff .react-perf/before.json                # stops after the warm-up if the edit did not reach the browser
-node $S/compare.mjs .react-perf/before.json .react-perf/after.json
+node $S/measure.mjs --url http://localhost:5173 --scenario .render-doctor/scenario.mjs --runs 5 --cpu 4 --out .render-doctor/after.json \
+  --expect-diff .render-doctor/before.json                # stops after the warm-up if the edit did not reach the browser
+node $S/compare.mjs .render-doctor/before.json .render-doctor/after.json
 ```
 
-For an app with a backend, add `--record-har .react-perf/api.har` to the first measurement and
-`--har .react-perf/api.har` to the later ones: fetch/XHR responses are recorded once and replayed in
+For an app with a backend, add `--record-har .render-doctor/api.har` to the first measurement and
+`--har .render-doctor/api.har` to the later ones: fetch/XHR responses are recorded once and replayed in
 every run, so backend latency and changing data stop adding noise. From a monorepo root, pass
 `--app-dir <app folder>`.
 
@@ -422,7 +480,7 @@ Every entry lists the evidence, the fix, and when not to apply it:
 | `hooks/` | `track-edit` (PostToolUse) and `require-verdict` (Stop), active only during a session |
 | `agents/render-profiler.md` | Subagent that runs measurements and returns short summaries |
 | `evals/` | `claude plugin eval` suite: trigger, near-miss, discipline and behavior cases ([guide](evals/README.md)) |
-| `examples/` | Demo app with ten planted bugs, a reference fix and the demo scenario; `demo-app-react18/` serves the same app with React 18 |
+| `examples/` | Demo app with ten planted bugs and a reference fix; `demo-app-react18/` serves it with React 18. `integrations/` exercises state management and React Compiler in Chrome |
 | `tests/` | Unit tests for the engine, hooks and the AGENTS.md generator (no browser needed) |
 | `docs/` | Architecture, design decisions, the no-Claude manual guide, case studies, plan coverage |
 | `assets/` | Logo (`logo.svg`, the source of `.claude-plugin/icon.png`), the README result card, the demo GIF (`demo.gif`, regenerated by `tools/render-demo.py`) and the GitHub social preview |
@@ -438,6 +496,8 @@ npm run demo         # demo dev server on :5173 (separate terminal)
 npm run selftest     # end-to-end checks against the demo
 npm run demo:react18      # the same demo on React 18, on :5174 (needs npm install --prefix examples/demo-app-react18)
 npm run selftest:react18  # the same checks on React 18
+npm ci --prefix examples/integrations  # optional, isolated dependencies for the state tests
+npm run selftest:state    # starts and closes its own Vite servers; Chrome required
 npm run build:assets      # re-render .claude-plugin/icon.png and assets/social-preview.png from their SVGs
 python3 tools/render-demo.py  # re-render assets/demo.gif (needs Pillow)
 npm run validate     # claude plugin validate . --strict
@@ -446,14 +506,31 @@ npm run evals        # trigger, negative and discipline evals (uses a model, cos
 
 CI (`.github/workflows/ci.yml`) runs the unit tests on Node 20 and 22, checks that the collector
 bundle and `AGENTS.md` are up to date, validates the plugin, and runs the end-to-end selftest in
-Chrome on React 19 and React 18. The eval job is manual because it costs money. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Chrome on React 19 and React 18, a legacy React 17 smoke test, and the state integration suite.
+The eval job is manual because it costs money. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### State management and React Compiler
+
+The [integration suite](examples/integrations/README.md) asks two questions about an order screen:
+does receiving a notification unnecessarily re-render 24 prices, and does changing the quantity
+still update all of them? It checks both the visible result and the component and hook reasons
+recorded by the engine. Cases cover local state, reducers, Context, `useSyncExternalStore`,
+Zustand, React Redux with Redux Toolkit, Jotai, MobX and Signals. Compiler comparisons keep the subscription unchanged
+and run the Babel plugin only on the second build. The tests check compiler output and runtime
+memo caches, not just the presence of a dependency.
+
+`npm run selftest:state -- query swr` tests TanStack Query and SWR against controlled HTTP
+responses. It checks pending UI, a confirmed write, rollback after a rejected write, and both
+unrelated and required refetches. The full `npm run selftest:state` suite produces a
+single offline dashboard at `.render-doctor/integrations/report.html`. These are controlled
+tests of the diagnostic engine, not rankings of state libraries.
 
 ## Requirements and limits
 
 - Node 20+, Google Chrome or Chromium, a React 17–19 app that runs in development mode. Timings need
   a development or profiling build; a production build gives render counts and causes only.
-- Verified end to end on React 19 and React 18.3. React 17 uses the same code paths as 18 but has no
-  end-to-end test.
+- Full demo selftests cover React 19 and React 18.3. React 17.0.2 has a narrower Chrome smoke
+  test for legacy `ReactDOM.render`, a real click, component updates and visible snapshots.
 - The collector must load before `react-dom`. A strict CSP or a custom script loader can block it;
   the tool then reports "No React commits observed".
 - Five runs per side detect large effects. Small real gains come back `INCONCLUSIVE`, and the agent

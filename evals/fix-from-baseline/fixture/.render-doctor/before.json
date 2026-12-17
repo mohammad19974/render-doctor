@@ -6,7 +6,7 @@
  "config": {
   "url": "http://localhost:5173",
   "path": "/",
-  "scenario": ".react-perf/scenario.mjs",
+  "scenario": ".render-doctor/scenario.mjs",
   "scenarioHash": "8caef9787b362f49",
   "runs": 5,
   "cpu": 4,

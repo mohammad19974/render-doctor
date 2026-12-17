@@ -77,6 +77,12 @@ inputs:
   compare-args:
     description: Extra arguments for compare.mjs, e.g. "--min-effect 10".
     default: ''
+  allow-fork-code:
+    description: >-
+      On pull_request_target, measure a pull request from a fork anyway. That runs the fork's code (install, dev
+      server, scenario) in a job that holds this repository's write token and secrets: set it only when every such
+      pull request is reviewed before the workflow runs. A fork's pull request is safe on pull_request.
+    default: 'false'
 
 outputs:
   verdict:
@@ -130,7 +136,9 @@ runs:
     - name: Measure base and head
       id: check
       shell: bash
-      # Inputs travel as environment variables, never through the shell line.
+      # Inputs travel as environment variables, never through the shell line. The token is not here:
+      # this step runs the pull request's code (install, dev server, scenario), and the comment is
+      # posted by the next step.
       env:
         INPUT_SCENARIO: ${{ inputs.scenario }}
         INPUT_URL: ${{ inputs.url }}
@@ -145,8 +153,8 @@ runs:
         INPUT_HAR: ${{ inputs.har }}
         INPUT_COMMENT: ${{ inputs.comment }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
-        INPUT_TOKEN: ${{ inputs.token }}
         INPUT_ID: ${{ inputs.id }}
+        INPUT_ALLOW_FORK_CODE: ${{ inputs.allow-fork-code }}
         INPUT_START_TIMEOUT: ${{ inputs.start-timeout }}
         INPUT_INSTALL_TIMEOUT: ${{ inputs.install-timeout }}
         INPUT_MEASURE_TIMEOUT: ${{ inputs.measure-timeout }}
@@ -161,6 +169,20 @@ runs:
         name: ${{ inputs.artifact-name || format('render-doctor-{0}', steps.check.outputs.id) }}
         path: ${{ steps.check.outputs.out-dir }}
         if-no-files-found: ignore
+
+    - name: Post the PR comment
+      if: inputs.comment == 'true' && steps.check.outputs.comment-pr != ''
+      shell: bash
+      env:
+        INPUT_TOKEN: ${{ inputs.token }}
+        # From the event, not from the measuring step's outputs, which the PR's code could write.
+        INPUT_PR: ${{ github.event.pull_request.number }}
+        # The check's id and summary path are computed from the inputs, as in the measuring step.
+        INPUT_ID: ${{ inputs.id }}
+        INPUT_SCENARIO: ${{ inputs.scenario }}
+        INPUT_UPDATE_ONLY: ${{ steps.check.outputs.comment-update-only }}
+        INPUT_FROM_FORK: ${{ steps.check.outputs.from-fork }}
+      run: node "$GITHUB_ACTION_PATH/skills/fix-rerenders/scripts/ci/action.mjs" comment
 
     # Last, so the summary, the comment and the reports exist before a failing verdict stops the job.
     - name: Verdict

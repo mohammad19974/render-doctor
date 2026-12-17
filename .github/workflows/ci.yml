@@ -121,6 +121,56 @@ jobs:
             console.log(r.skipped ? "skipped: " + r.skipped : [...rules]);
             process.exit(want.every((w) => rules.has(w)) ? 0 : 1);'
 
+  state-integrations:
+    name: State management and React Compiler (Chrome)
+    runs-on: ubuntu-latest
+    needs: unit
+    timeout-minutes: 25
+    env:
+      CHROME_PATH: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            skills/fix-rerenders/scripts/package-lock.json
+            examples/integrations/package-lock.json
+      - run: npm ci --prefix skills/fix-rerenders/scripts
+      - run: npm ci --prefix examples/integrations
+      - run: npm run lint --prefix examples/integrations
+      - run: npm run selftest:state
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: state-integrations
+          path: |
+            .render-doctor/integrations/*.json
+            .render-doctor/integrations/report.html
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
+
+  react17-smoke:
+    name: React 17 legacy root smoke (Chrome)
+    runs-on: ubuntu-latest
+    needs: unit
+    timeout-minutes: 10
+    env:
+      CHROME_PATH: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --prefix skills/fix-rerenders/scripts
+      - name: Measure a click with ReactDOM.render
+        run: |
+          prefix=$(mktemp -d "$RUNNER_TEMP/react17.XXXXXX")
+          npm install --prefix "$prefix" --ignore-scripts --no-save --no-package-lock --no-audit --no-fund react@17.0.2 react-dom@17.0.2
+          node tools/smoke-react17.mjs "$prefix"
+
   pr-check:
     name: PR check end to end (demo app as base and head)
     runs-on: ubuntu-latest

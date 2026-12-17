@@ -8,11 +8,13 @@ import { join } from 'node:path';
 import { tmp, writeJson, REPO } from './helpers/report.mjs';
 import { upsertComment } from '../skills/fix-rerenders/scripts/ci/comment.mjs';
 import { marker } from '../skills/fix-rerenders/scripts/ci/summary.mjs';
-import { main, plan, baseOf, annotation } from '../skills/fix-rerenders/scripts/ci/action.mjs';
+import { main, plan, baseOf, annotation, commentStep } from '../skills/fix-rerenders/scripts/ci/action.mjs';
 import { parseArgs, UsageError } from '../skills/fix-rerenders/scripts/ci/pr-check.mjs';
 
 // ---------- a fake GitHub ----------
 function github(comments = [], { deny = null } = {}) {
+  const BOT = { login: 'github-actions[bot]', type: 'Bot' }; // who GITHUB_TOKEN writes as
+  for (const c of comments) c.user ||= BOT;
   const calls = [];
   let nextId = 1000;
   const reply = (status, json) => ({ status, json: async () => json });
@@ -20,9 +22,10 @@ function github(comments = [], { deny = null } = {}) {
     const method = init.method || 'GET', path = new URL(url).pathname + new URL(url).search;
     calls.push({ method, path, body: init.body ? JSON.parse(init.body) : null, headers: init.headers });
     if (deny && deny.methods.includes(method)) return reply(deny.status, { message: deny.message });
+    if (method === 'GET' && path === '/user') return reply(403, { message: 'Resource not accessible by integration' }); // as for GITHUB_TOKEN
     let m;
     if (method === 'GET' && (m = path.match(/^\/repos\/acme\/shop\/issues\/7\/comments\?per_page=100&page=(\d+)$/))) return reply(200, comments.slice((m[1] - 1) * 100, m[1] * 100));
-    if (method === 'POST' && path === '/repos/acme/shop/issues/7/comments') { const c = { id: nextId++, body: JSON.parse(init.body).body, html_url: 'https://github.com/acme/shop/pull/7#issuecomment-new' }; comments.push(c); return reply(201, c); }
+    if (method === 'POST' && path === '/repos/acme/shop/issues/7/comments') { const c = { id: nextId++, body: JSON.parse(init.body).body, user: BOT, html_url: 'https://github.com/acme/shop/pull/7#issuecomment-new' }; comments.push(c); return reply(201, c); }
     if (method === 'PATCH' && (m = path.match(/^\/repos\/acme\/shop\/issues\/comments\/(\d+)$/))) { const c = comments.find((x) => x.id === +m[1]); c.body = JSON.parse(init.body).body; return reply(200, c); }
     return reply(404, { message: 'Not Found' });
   };
@@ -65,7 +68,7 @@ test('the comment is found on any page of a long thread', async () => {
   const r = await post(gh, { body: body('IMPROVED') });
   assert.equal(r.action, 'updated');
   assert.match(thread[204].body, /IMPROVED/);
-  assert.deepEqual(gh.calls.filter((c) => c.method === 'GET').map((c) => c.path.match(/page=(\d+)$/)[1]), ['1', '2', '3']);
+  assert.deepEqual(gh.calls.filter((c) => c.method === 'GET' && c.path !== '/user').map((c) => c.path.match(/page=(\d+)$/)[1]), ['1', '2', '3']);
   assert.equal(thread.length, 230);
 });
 
@@ -92,15 +95,39 @@ test('bad input is refused before anything is sent', async () => {
   await assert.rejects(post(gh, { repo: 'acme' }), /Invalid repository/);
   await assert.rejects(post(gh, { pr: 'abc' }), /Invalid pull request number/);
   await assert.rejects(post(gh, { token: '' }), /No token/);
-  await assert.rejects(post(gh, { body: 'no marker here' }), /does not carry the marker/);
+  await assert.rejects(post(gh, { body: 'no marker here' }), /does not start with the marker/);
   assert.equal(gh.calls.length, 0);
+});
+
+test('a comment with the marker written by a person is never edited; a personal token edits its own', async () => {
+  const human = { id: 1, body: body('REGRESSED'), user: { login: 'mallory', type: 'User' }, html_url: 'u1' };
+  const gh = github([human]);
+  const r = await post(gh, { body: body('IMPROVED') });
+  assert.equal(r.action, 'created');
+  assert.match(human.body, /REGRESSED/, 'the pasted marker did not hand over the comment');
+  // A personal token: GET /user names the account, and only its comments count.
+  const own = { id: 2, body: body('REGRESSED'), user: { login: 'me', type: 'User' }, html_url: 'u2' };
+  const pat = github([{ ...human }, own]);
+  const inner = pat.fetchImpl;
+  pat.fetchImpl = async (url, init = {}) => (new URL(url).pathname === '/user' ? { status: 200, json: async () => ({ login: 'me' }) } : inner(url, init));
+  assert.equal((await post(pat, { body: body('IMPROVED') })).action, 'updated');
+  assert.match(own.body, /IMPROVED/);
+});
+
+test('a GitHub error on GET /user is reported, not guessed around (no duplicate comment)', async () => {
+  const gh = github([]);
+  const inner = gh.fetchImpl;
+  gh.fetchImpl = async (url, init = {}) => (new URL(url).pathname === '/user' ? { status: 502, json: async () => ({ message: 'Bad Gateway' }) } : inner(url, init));
+  const r = await post(gh);
+  assert.deepEqual([r.action, r.status], ['failed', 502]);
+  assert.equal(gh.comments.length, 0);
 });
 
 test('GitHub Enterprise: the API URL of the server is used', async () => {
   const seen = [];
   await upsertComment({ repo: 'acme/shop', pr: 7, token: 't', body: body('X'), id: 'search', apiUrl: 'https://ghe.example.com/api/v3/',
     fetchImpl: async (url) => { seen.push(url); return { status: 200, json: async () => [] }; } }).catch(() => {});
-  assert.equal(seen[0], 'https://ghe.example.com/api/v3/repos/acme/shop/issues/7/comments?per_page=100&page=1');
+  assert.deepEqual(seen.slice(0, 2), ['https://ghe.example.com/api/v3/user', 'https://ghe.example.com/api/v3/repos/acme/shop/issues/7/comments?per_page=100&page=1']);
 });
 
 // ---------- the action ----------
@@ -297,4 +324,122 @@ test('action.yml: every input reaches the entry point as INPUT_*, none through a
   }
   assert.match(runsBlock, /uses: actions\/upload-artifact@v\d+\n/, 'pinned to a major version');
   assert.match(runsBlock, /exit "\$\{CODE:-3\}"/, 'the last step fails the job with the check\'s exit code');
+});
+
+// ---------- the action: where the token and the code of a pull request meet ----------
+const FORK_EVENT = { pull_request: { ...PR_EVENT.pull_request, head: { sha: 'b'.repeat(40), repo: { full_name: 'stranger/shop' } } } };
+const warned = (printed, re) => printed.some((l) => l.startsWith('::warning title=render-doctor::') && re.test(l));
+
+test('action: pull_request_target for a fork is refused unless allow-fork-code is set; a same-repo one is fine', async () => {
+  const target = { GITHUB_EVENT_NAME: 'pull_request_target' };
+  assert.throws(() => plan(actionEnv({}, FORK_EVENT, target)), (e) => e instanceof UsageError && /allow-fork-code/.test(e.message));
+  assert.equal(plan(actionEnv({ 'allow-fork-code': 'true' }, FORK_EVENT, target)).fromFork, true);
+  assert.equal(plan(actionEnv({}, PR_EVENT, target)).fromFork, false);
+  assert.throws(() => plan(actionEnv({ 'allow-fork-code': 'false' }, FORK_EVENT, target)), /allow-fork-code/);
+  // pull_request (read-only token) from a fork is the supported way and needs no opt-in.
+  assert.equal(plan(actionEnv({}, FORK_EVENT)).fromFork, true);
+  // main(): the refusal is an error annotation and exit code 2, and nothing is measured.
+  let ran = false;
+  const printed = [];
+  const env = actionEnv({}, FORK_EVENT, target);
+  const code = await main(env, { check: async () => { ran = true; }, print: (l) => printed.push(l) });
+  assert.equal([code, ran].join(), '2,false');
+  assert.match(printed[0], /^::error title=render-doctor::.*allow-fork-code/);
+  assert.equal(outputs(env)['exit-code'], '2');
+});
+
+test('action: the token comes from the token input only, never from GITHUB_TOKEN; a token in the env is warned about', async () => {
+  assert.equal(plan(actionEnv({ token: '' }, PR_EVENT, { GITHUB_TOKEN: 'env-token' })).token, '');
+  assert.equal(plan(actionEnv({ token: '' }, PR_EVENT, { GH_TOKEN: 'env-token' })).token, '');
+  assert.equal(plan(actionEnv({ token: 'input-token' }, PR_EVENT, { GITHUB_TOKEN: 'env-token' })).token, 'input-token');
+  const withEnv = await runAction(actionEnv({}, PR_EVENT, { GITHUB_TOKEN: 'env-token' }));
+  assert.ok(warned(withEnv.printed, /GITHUB_TOKEN or GH_TOKEN is set in the env/), withEnv.printed.join('\n'));
+  assert.ok(warned((await runAction(actionEnv({}, PR_EVENT, { GH_TOKEN: 'x' }))).printed, /GITHUB_TOKEN or GH_TOKEN/));
+  assert.equal(warned((await runAction(actionEnv())).printed, /GITHUB_TOKEN or GH_TOKEN/), false, 'no warning without a token in the env');
+  // The env token is not used to comment either.
+  const noInput = await runAction(actionEnv({ token: '' }, PR_EVENT, { GITHUB_TOKEN: 'env-token' }));
+  assert.equal(noInput.seen.comment, undefined);
+  assert.equal(noInput.gh.calls.length, 0);
+});
+
+test('action: issue_comment and workflow_run runs get a warning about the code they check out', async () => {
+  for (const name of ['issue_comment', 'workflow_run']) {
+    const { printed } = await runAction(actionEnv({ 'base-ref': 'main' }, {}, { GITHUB_EVENT_NAME: name }));
+    assert.ok(warned(printed, new RegExp(`This ${name} run has write access and secrets`)), `${name}: ${printed.join('\n')}`);
+  }
+  assert.equal(plan(actionEnv({ 'base-ref': 'main' }, {}, { GITHUB_EVENT_NAME: 'issue_comment' })).trustedCheckout, true);
+  const pr = await runAction(actionEnv());
+  assert.equal(warned(pr.printed, /write access and secrets/), false);
+});
+
+test('action: without a token input the comment is left to the next step through outputs, and nothing is posted', async () => {
+  const forkEnv = actionEnv({ token: '' }, FORK_EVENT);
+  const fork = await runAction(forkEnv);
+  assert.equal(fork.gh.calls.length, 0);
+  assert.equal(fork.seen.comment, undefined);
+  assert.deepEqual([fork.out['comment-pr'], fork.out['comment-update-only'], fork.out['from-fork']], ['7', 'false', 'true']);
+  const same = await runAction(actionEnv({ token: '' }), { result: { outcome: 'same-code', failed: false, exitCode: 0, evidence: 'identical', verdict: null, findingsDiff: null, head: { measured: false, report: 'x' } } });
+  assert.deepEqual([same.out['comment-pr'], same.out['comment-update-only'], same.out['from-fork']], ['7', 'true', 'false']);
+  // Not inside Actions (no GITHUB_OUTPUT): the summary is on the job page only, and that is said.
+  const env = actionEnv({ token: '' });
+  delete env.GITHUB_OUTPUT;
+  const printed = [];
+  const code = await main(env, { check: async (o) => checkResult()(o), comment: async () => { throw new Error('must not post'); }, print: (l) => printed.push(l) });
+  assert.equal(code, 1);
+  assert.ok(warned(printed, /No token for the PR comment/), printed.join('\n'));
+});
+
+test('action comment step: posts the summary file the measuring step wrote, with the inputs it was given', async () => {
+  const dir = tmp();
+  const file = join(dir, 'summary.md');
+  writeFileSync(file, body('IMPROVED'));
+  const calls = [], printed = [];
+  const env = { INPUT_BODY_FILE: file, INPUT_PR: '7', INPUT_ID: 'search', INPUT_UPDATE_ONLY: 'true', INPUT_TOKEN: 'step-token', GITHUB_REPOSITORY: 'acme/shop', GITHUB_API_URL: 'https://ghe.example.com/api/v3' };
+  await commentStep(env, { comment: async (args) => { calls.push(args); return { action: 'created', url: 'https://example.com/c' }; }, print: (l) => printed.push(l) });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { repo: 'acme/shop', pr: 7, token: 'step-token', body: body('IMPROVED'), id: 'search', updateOnly: true, apiUrl: 'https://ghe.example.com/api/v3' });
+  assert.deepEqual(printed, ['PR comment created: https://example.com/c']);
+  // update-only defaults to false
+  await commentStep({ ...env, INPUT_UPDATE_ONLY: '' }, { comment: async (args) => { calls.push(args); return { action: 'skipped' }; }, print: () => {} });
+  assert.equal(calls[1].updateOnly, false);
+});
+
+test('action comment step: a missing summary file is a warning, not a crash, and nothing is posted', async () => {
+  let posted = false;
+  const printed = [];
+  await commentStep({ INPUT_BODY_FILE: join(tmp(), 'nope.md'), INPUT_PR: '7', INPUT_TOKEN: 't', GITHUB_REPOSITORY: 'acme/shop' },
+    { comment: async () => { posted = true; return { action: 'created' }; }, print: (l) => printed.push(l) });
+  assert.equal(posted, false);
+  assert.ok(warned(printed, /No summary to post \(ENOENT/), printed.join('\n'));
+});
+
+test('action: the last output of a failed step cannot inject workflow commands into the log', async () => {
+  const mk = (logTail) => ({ outcome: 'error', failed: true, exitCode: 3, evidence: 'head: start failed', verdict: null, findingsDiff: null,
+    error: { stage: 'start', side: 'head', message: 'x', hint: null, logTail } });
+  const { printed } = await runAction(actionEnv(), { result: mk('vite v7\n::error::pwned\n  ::add-mask::secret\nfine') });
+  const tail = printed.find((l) => l.startsWith('--- last output of the failed step ---'));
+  assert.ok(tail, printed.join('\n'));
+  const lines = tail.split('\n').slice(1);
+  assert.deepEqual(lines, ['vite v7', '\u200b::error::pwned', '  \u200b::add-mask::secret', 'fine']);
+  for (const l of lines) assert.doesNotMatch(l, /^\s*::/, 'no line is a workflow command');
+  const first = await runAction(actionEnv(), { result: mk('::error::pwned') });
+  assert.equal(first.printed.find((l) => l.startsWith('--- last output')).split('\n')[1], '\u200b::error::pwned');
+});
+
+// ---------- the comment is found by its marker at the start of the body ----------
+test('comment: a body that holds the marker only later is refused before anything is sent', async () => {
+  const gh = github();
+  await assert.rejects(post(gh, { body: `intro line\n${body('REGRESSED')}` }), /does not start with the marker/);
+  await assert.rejects(post(gh, { body: ` ${body('REGRESSED')}` }), /does not start with the marker/, 'not even a leading space');
+  assert.equal(gh.calls.length, 0);
+});
+
+test('comment: a bot comment that merely quotes the marker (not at the start) is not edited; a new comment is created', async () => {
+  const quote = { id: 3, body: `Quoting the PR description:\n${body('REGRESSED')}`, html_url: 'u3' };
+  const gh = github([quote]);
+  const r = await post(gh, { body: body('IMPROVED') });
+  assert.equal(r.action, 'created');
+  assert.equal(gh.comments.length, 2);
+  assert.match(quote.body, /REGRESSED/, 'the quoting comment is unchanged');
+  assert.equal(gh.calls.some((c) => c.method === 'PATCH'), false);
 });

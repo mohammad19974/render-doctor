@@ -6,4 +6,4 @@ timeout_seconds: 900
 allowed_tools: [Read, Glob, Grep, Skill]
 ---
 
-Typing in the search box of this React app is slow. I already captured a baseline measurement of the typing scenario in .react-perf/before.json; there is no browser or dev server in this environment, so you cannot re-measure. Diagnose the baseline and fix the most important problems in src/App.jsx. Be honest about what is and is not proven.
+Typing in the search box of this React app is slow. I already captured a baseline measurement of the typing scenario in .render-doctor/before.json; there is no browser or dev server in this environment, so you cannot re-measure. Diagnose the baseline and fix the most important problems in src/App.jsx. Be honest about what is and is not proven.

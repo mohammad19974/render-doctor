@@ -1,4 +1,4 @@
-// Ensure the output directory exists, and when it is `.react-perf`, drop a self-ignoring
+// Ensure the output directory exists, and when it is `.render-doctor`, drop a self-ignoring
 // `.gitignore` inside it so measurement reports, traces and auth state never pollute `git status`
 // or touch the project's own tracked `.gitignore`.
 import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path';
 export function ensureOutDir(filePath) {
   const dir = resolve(filePath, '..');
   mkdirSync(dir, { recursive: true });
-  if (basename(dir) !== '.react-perf') return;
+  if (basename(dir) !== '.render-doctor') return;
   try {
     if (lstatSync(dir).isSymbolicLink()) return;
     const gi = join(dir, '.gitignore');

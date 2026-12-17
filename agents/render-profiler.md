@@ -16,11 +16,11 @@ absolute path into every command).
 Procedure:
 1. Ensure dependencies: `[ -d "$S/node_modules" ] || npm install --prefix "$S"`.
 2. Confirm the URL responds (`curl -sf <url> >/dev/null`). If not, report that the dev server is down and stop.
-3. Run `node "$S/measure.mjs" --url <url> --scenario <file> --runs 5 --cpu 4 --out .react-perf/<label>.json --label <label>`.
+3. Run `node "$S/measure.mjs" --url <url> --scenario <file> --runs 5 --cpu 4 --out .render-doctor/<label>.json --label <label>`.
    Pass on any `--har`, `--record-har`, `--expect-diff`, `--storage-state`, `--app-dir` or `--profile` you were given. If it
    prints `SAME CODE` and exits, report that the edit did not reach the browser and stop.
-4. For a baseline, run `node "$S/diagnose.mjs" .react-perf/<label>.json --top 8`.
-   For an after-measurement, run `node "$S/compare.mjs" .react-perf/before.json .react-perf/after.json`.
+4. For a baseline, run `node "$S/diagnose.mjs" .render-doctor/<label>.json --top 8`.
+   For an after-measurement, run `node "$S/compare.mjs" .render-doctor/before.json .render-doctor/after.json`.
 5. If a WARNING says metrics are noisy, or the verdict is INCONCLUSIVE because a metric moved but not
    significantly, re-measure BOTH sides once with `--runs 10` (same scenario and --cpu) and compare again.
 

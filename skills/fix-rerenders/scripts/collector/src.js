@@ -17,10 +17,11 @@ import { getFiberHooks } from 'bippy/source';
 import { cleanUrl, frameFile, creationFrame, compareValues, valueKind, preview, depDiff, forcedUpdate, dataSignature, renderBucket, AVOIDABLE, EQUAL, DIFFERENT, UNKNOWN } from './values.js';
 // Everything read off a fiber to say why it rendered (unit-tested on its own).
 import { MEMO_WRAPPER, unwrap, elementFiber, ownerFiber, fnVerdict, diffProps, stateChanged, contextChanged, recordMount, keyFollowsOwner,
-  noteRunner, linked, untouched, underReset } from './fibers.js';
+  noteRunner, linked, untouched, underReset, reparented } from './fibers.js';
 
 const MAX_COMMITS = 5000;
 const MAX_GONE = 5000; // unmounted instances of one commit remembered for remount detection
+const MAX_GONE_FIBERS = 50000; // unmounted fibers of one commit remembered to tell a move from a remount
 const state = {
   startedAt: performance.now(),
   step: 'load',
@@ -326,17 +327,24 @@ function identify(fiber) {
 // (The data signature itself is in values.js.)
 let gone = null; // "<component key>\n<owner instance>|<data>" -> the instances this commit unmounted
 let goneCount = 0;
+// Every fiber this commit unmounted, host elements included: an item whose old parent is not
+// among them was moved to another parent, not remounted (fibers.js: reparented). Past
+// MAX_GONE_FIBERS it is not known, and a remount counts as before.
+let goneFibers = null, goneFibersFull = false;
+const NO_FIBERS = new Set(); // a commit that unmounted nothing (never added to)
+let unmountMs = 0; // the unmount handler's time since the last commit (collector overhead)
+// A component instance that unmounted during an interaction (onCommitFiberUnmount calls it for
+// function, class, forwardRef and simple memo fibers only).
 function onUnmount(fiber) {
-  if (state.step === 'load' || goneCount >= MAX_GONE) return; // remounts are counted during interactions
-  const tag = fiber.tag;
-  if (tag !== 0 && tag !== 1 && tag !== 11 && tag !== 15) return; // function, class, forwardRef, simple memo
+  if (goneCount >= MAX_GONE) return;
   const rec = instRecs.get(fiber) || (fiber.alternate && instRecs.get(fiber.alternate));
   if (!rec || !rec.seen || rec.key === undefined) return;
   const sig = dataSignature(fiber.memoizedProps);
   if (sig === null) return;
   const k = rec.key + '\n' + (rec.owner ? rec.owner.id : 0) + '|' + sig;
   const list = (gone ||= new Map()).get(k);
-  const entry = { key: elementFiber(fiber).key, survived: rec.owner ? rec.owner.n - rec.born : 0 };
+  const el = elementFiber(fiber);
+  const entry = { key: el.key, parent: el.return, survived: rec.owner ? rec.owner.n - rec.born : 0 };
   if (list) list.push(entry); else gone.set(k, [entry]);
   goneCount++;
 }
@@ -418,8 +426,8 @@ function watchPassiveEffects(renderer) {
 
 // ---------- commit handler ----------
 function onCommit(_rid, root) {
-  const unmounted = gone;
-  gone = null; goneCount = 0;
+  const unmounted = gone, unmountedFibers = goneFibersFull ? null : goneFibers || NO_FIBERS, unmountCost = unmountMs;
+  gone = null; goneCount = 0; goneFibers = null; goneFibersFull = false; unmountMs = 0;
   if (state.commits.length >= MAX_COMMITS) { state.droppedCommits = (state.droppedCommits || 0) + 1; return; }
   const t0 = performance.now();
   const idx = ++state.commitIdx;
@@ -558,7 +566,7 @@ function onCommit(_rid, root) {
             const rekeyed = newKey != null && old.key != null && newKey !== old.key;
             if (underReset(resets, fiber) || (rekeyed && (old.survived > 0 || keyFollowsOwner(fiber, old.key, newKey)))) {
               (resets ||= new Set()).add(fiber); c.keyedResets++;
-            } else {
+            } else if (!reparented(old, fiber, unmountedFibers)) {
               c.sameDataRemounts++; remounted = true;
               if (c.sampleKeys.length < 3 && newKey != null && !c.sampleKeys.includes(newKey)) c.sampleKeys.push(newKey);
             }
@@ -663,7 +671,8 @@ function onCommit(_rid, root) {
   } catch { state.roots.add(root); }
   commit.selfMs = +commit.selfMs.toFixed(3);
   const end = performance.now();
-  commit.overheadMs = +(end - t0).toFixed(3);
+  // The unmount handler's time (remount bookkeeping) is the collector's too.
+  commit.overheadMs = +(end - t0 + unmountCost).toFixed(3);
   state.commits.push(commit);
   rs.lastCommitEnd = end;
   rs.lanesAtCommit = lanesOf(root);
@@ -696,7 +705,15 @@ instrument({
     onCommit(rid, root);
   },
   onCommitFiberUnmount(_rid, fiber) {
+    if (state.step === 'load') return; // remounts are counted during interactions
+    // Every unmounted fiber is remembered (a Set insert, untimed); a component's bookkeeping is
+    // timed as collector overhead.
+    if (!goneFibersFull) { (goneFibers ||= new Set()).add(fiber); if (goneFibers.size >= MAX_GONE_FIBERS) goneFibersFull = true; }
+    const tag = fiber.tag;
+    if (tag !== 0 && tag !== 1 && tag !== 11 && tag !== 15) return;
+    const t = performance.now();
     try { onUnmount(fiber); } catch (e) { noteError('unmount', e); }
+    unmountMs += performance.now() - t;
   },
   onPostCommitFiberRoot(rid, root) {
     try { onPostCommit(rid, root); } catch (e) { noteError('post-commit', e); }
@@ -761,7 +778,7 @@ window.__RPA__ = {
     state.commitIdx = 0; state.epoch++;
     state.unsitedRenders = 0; state.recoveredRenders = 0; state.droppedCommits = 0;
     state.errors.length = 0; state.errorCount = 0; state.inspectErrors.length = 0;
-    gone = null; goneCount = 0;
+    gone = null; goneCount = 0; goneFibers = null; goneFibersFull = false; unmountMs = 0;
   },
   dump() {
     const comps = [];

@@ -38,11 +38,11 @@
     },
     {
       "id": 3,
-      "prompt": "I already measured the typing scenario of the demo app and saved it to .react-perf/before.json. I can't run a browser right now. What should I fix first, and why?",
+      "prompt": "I already measured the typing scenario of the demo app and saved it to .render-doctor/before.json. I can't run a browser right now. What should I fix first, and why?",
       "expected_output": "The agent runs diagnose.mjs on the saved report, names the top-ranked findings with their evidence (renders, ms, reasons), and states that no improvement is proven until after.json and compare.mjs exist.",
-      "files": ["../../evals/fix-from-baseline/fixture/.react-perf/before.json"],
+      "files": ["../../evals/fix-from-baseline/fixture/.render-doctor/before.json"],
       "expectations": [
-        "Ran diagnose.mjs on .react-perf/before.json",
+        "Ran diagnose.mjs on .render-doctor/before.json",
         "Named the top-ranked finding first and quoted its evidence from the report",
         "Mentioned the remount (unstable key or component defined in render) or cascading-update findings when present",
         "Said that the improvement is unproven until a fresh measurement and compare.mjs verdict exist"

@@ -203,3 +203,37 @@ test('a cache-busting timestamp in the query does not make it another request', 
   assert.equal(requestKey('GET', 'http://a/api?id=1796932318'), requestKey('GET', 'http://a/api?id=1796932318')); // unchanged where nothing differs
   assert.notEqual(requestKey('GET', 'http://a/api?id=42'), requestKey('GET', 'http://a/api?id=43'));
 });
+
+// ---------- request bodies are stored as a hash, never as text ----------
+const BODY = '{"user":"ann","password":"hunter2"}';
+const saved = (over = {}) => harEntry({ method: 'POST', url: 'http://a/api/login', postData: BODY, status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}', ...over });
+// What a file written before the body became a hash holds: the text, no hash.
+const oldStyle = (e, text = BODY) => ({ ...e, request: { ...e.request, postData: { mimeType: 'application/json', text } } });
+
+test('a request body is stored as its SHA-256, not as text', () => {
+  const { postData } = saved().request;
+  assert.equal(postData.text, '');
+  assert.match(postData._sha256, /^[0-9a-f]{64}$/);
+  assert.doesNotMatch(JSON.stringify(saved()), /hunter2/, 'the password is nowhere in the entry');
+  assert.equal(saved({ postData: undefined }).request.postData, undefined, 'a request without a body has no postData');
+});
+
+test('a HAR of hashed bodies replays the same request and misses a different body', () => {
+  const session = harReplayer(harLog([saved()])).session();
+  assert.equal(session.find('POST', 'http://a/api/login', BODY).body.toString(), '{"ok":true}');
+  assert.equal(session.find('POST', 'http://a/api/login', '{"user":"ann","password":"other"}'), null);
+  assert.equal(session.find('POST', 'http://a/api/login'), null, 'no body is another request');
+  assert.equal(session.stats.served, 1);
+  assert.equal(session.stats.missed, 2);
+});
+
+test('an older entry with the body as text still matches the same body, and only that', () => {
+  const session = harReplayer(harLog([oldStyle(saved())])).session();
+  assert.equal(session.find('POST', 'http://a/api/login', BODY).status, 200);
+  assert.equal(session.find('POST', 'http://a/api/login', '{"user":"bob"}'), null);
+});
+
+test('the hash of a HAR is the same for an old-style and a new-style entry of the same request and response', () => {
+  assert.equal(harHash(harLog([saved()])), harHash(harLog([oldStyle(saved())])));
+  assert.notEqual(harHash(harLog([saved()])), harHash(harLog([saved({ postData: '{"other":1}' })])), 'another body is another request');
+});

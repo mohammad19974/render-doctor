@@ -608,6 +608,57 @@ test('the same visible output keeps IMPROVED and says what was checked', () => {
   assert.match(r.stdout, /Visible behavior: the same at the end of all 2 steps/);
 });
 
+test('a flaky result blocks a win, even when a separate visible change is allowed', () => {
+  const before = withBehavior(fewerRenders.before, seen(DARK));
+  const flaky = seen(DARK);
+  flaky.samples[1].steps[0].texts = ['0\tFailed', '0\tItem 1', '0\tItem 2'];
+  const after = withBehavior(fewerRenders.after, flaky);
+  const r = compare(before, after);
+  assert.equal(r.code, 1);
+  assert.equal(r.verdict.verdict, 'inconclusive');
+  assert.equal(r.verdict.perfVerdict, 'improved');
+  assert.equal(r.verdict.evidence, null);
+  assert.match(r.stdout, /Visible behavior: UNCERTAIN/);
+  assert.match(r.stdout, /load.*Failed/);
+  assert.match(r.stdout, /check\.text/);
+  assert.equal(compare(after, before).verdict.verdict, 'regressed');
+  assert.equal(compare(before, withBehavior(fewerRenders.before, flaky)).verdict.verdict, 'no-change');
+  for (const sample of flaky.samples) sample.steps[1].styles = [LIGHT];
+  assert.equal(compare(before, after).verdict.verdict, 'behavior-changed');
+  const allowed = compare(before, after, ['--allow-behavior-change']);
+  assert.equal(allowed.verdict.verdict, 'inconclusive');
+  assert.equal(allowed.verdict.behavior.status, 'changed');
+  assert.ok(allowed.verdict.behavior.uncertain.length);
+});
+
+test('different dynamic text declarations make the comparison invalid', () => {
+  const r = compare(withBehavior(fewerRenders.before, seen(DARK)),
+    withBehavior(fewerRenders.after, seen(DARK), { config: { dynamicText: ['time'] } }));
+  assert.equal(r.verdict.verdict, 'invalid');
+  assert.match(r.stdout, /dynamicText/);
+});
+
+test('a different requested behavior sample count requires a matching baseline', () => {
+  const r = compare(withBehavior(fewerRenders.before, seen(DARK), { config: { behaviorSamples: 2 } }),
+    withBehavior(fewerRenders.after, seen(DARK, 4), { config: { behaviorSamples: 4 } }));
+  assert.equal(r.verdict.verdict, 'invalid');
+  assert.match(r.stdout, /behavior samples/);
+});
+
+test('--html writes an offline report for a failed verdict without changing the exit status', () => {
+  const path = join(tmp(), 'nested', 'report.html');
+  const r = compare(withBehavior(fewerRenders.before, seen(DARK)), withBehavior(fewerRenders.after, seen(LIGHT)), ['--html', path]);
+  assert.equal(r.code, 1);
+  assert.equal(r.verdict.verdict, 'behavior-changed');
+  assert.match(readFileSync(path, 'utf8'), /BEHAVIOR-CHANGED/i);
+  assert.equal(compare(report(), report(), ['--html']).code, 2);
+  const dir = tmp();
+  const before = writeJson(dir, 'before.json', report());
+  const after = writeJson(dir, 'after.json', report());
+  assert.equal(runScript('compare.mjs', [before, after, '--html', after]).code, 2);
+  assert.equal(JSON.parse(readFileSync(after, 'utf8')).tool, 'render-doctor');
+});
+
 test('--allow-behavior-change: an intended visible change keeps the performance verdict and is recorded with what changed', () => {
   const r = compare(withBehavior(fewerRenders.before, seen(DARK)), withBehavior(fewerRenders.after, seen(LIGHT)), ['--allow-behavior-change']);
   assert.equal(r.code, 0, r.stdout);
@@ -629,8 +680,8 @@ test('reports without behavior snapshots (older versions) are compared as before
   assert.equal(mixed.verdict.verdict, 'improved');
   assert.match(mixed.stdout, /Visible-behavior check skipped: before has no behavior snapshots/);
   const single = compare(withBehavior(fewerRenders.before, seen(DARK)), withBehavior(fewerRenders.after, seen(LIGHT, 1)));
-  assert.equal(single.verdict.verdict, 'improved');
-  assert.match(single.stdout, /Visible-behavior check skipped: after has 1 usable behavior snapshot/);
+  assert.equal(single.verdict.verdict, 'inconclusive');
+  assert.match(single.stdout, /after has 1 usable behavior snapshot/);
 });
 
 test('a visible change outranks NO-CHANGE and REGRESSED; INVALID stays INVALID', () => {
@@ -660,4 +711,77 @@ test('a run in which React first rendered inside a step (late hydration) is warn
   assert.ok(r.verdict.warnings.some((w) => /In 1 of 5 runs of after, React first rendered during "type-query"/.test(w) && /--ready-timeout/.test(w)), r.verdict.warnings.join('\n'));
   const fine = compare(report({ metrics: fewerRenders.before }), { ...report({ metrics: fewerRenders.after }), readiness: { states: [], lateRuns: 0, lateSteps: [] } });
   assert.equal(fine.verdict.warnings.some((w) => /React first rendered/.test(w)), false);
+});
+
+// ---------- render-count gate: more renders are only a regression when they are avoidable or slower ----------
+// judged: renders whose cause could be judged (default: all of them); load: renders outside the journey.
+const gate = (beforeCount, afterCount, avoid, { selfMs = [40, 40.3], reactSelf = [100, 100.3], judged = [beforeCount, afterCount], load = [60, 60] } = {}) => {
+  const mk = (i, avoidable, s, rs, j, l) => report({ metrics: {
+    interactionRenders: flat(i), renders: flat(i + l), interactionSelfMs: flat(s), reactSelfMs: flat(rs),
+    ...(avoidable === null ? {} : { avoidableRenders: flat(avoidable), ...(j === null ? {} : { judgedRenders: flat(j) }) }),
+  } });
+  return compare(mk(beforeCount, avoid?.[0] ?? null, selfMs[0], reactSelf[0], judged?.[0] ?? null, load[0]),
+    mk(afterCount, avoid?.[1] ?? null, selfMs[1], reactSelf[1], judged?.[1] ?? null, load[1]));
+};
+
+test('render-count gate: more renders with no more avoidable renders and unchanged React time are not a regression', () => {
+  const r = gate(200, 212, [30, 30]);
+  assert.equal(r.verdict.verdict, 'no-change', r.stdout);
+  const row = r.verdict.metrics.find((m) => m.metric === 'interactionRenders');
+  assert.equal(row.needed, true);
+  assert.ok(r.verdict.warnings.some((w) => /interactionRenders rose/.test(w) && /avoidable renders did not/.test(w)), r.verdict.warnings.join('\n'));
+  assert.match(r.stdout, /more, all needed/);
+});
+
+test('render-count gate: more renders AND more avoidable renders is a regression', () => {
+  const r = gate(200, 212, [30, 42]);
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+  const row = r.verdict.metrics.find((m) => m.metric === 'interactionRenders');
+  assert.notEqual(row.needed, true);
+});
+
+test('render-count gate: needed renders that cost React time are still a regression', () => {
+  const r = gate(200, 212, [30, 30], { selfMs: [40, 50], reactSelf: [100, 110] });
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+});
+
+test('render-count gate: reports without avoidableRenders are judged on the count alone (older behavior)', () => {
+  const r = gate(200, 212, null);
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+  assert.equal(r.verdict.metrics.some((m) => m.metric === 'avoidableRenders'), false);
+});
+
+test('render-count gate: a rise in renders whose cause could not be judged is still a regression', () => {
+  const r = gate(200, 212, [30, 30], { judged: [150, 150] }); // the 12 new renders are unknown-props / children
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+  assert.notEqual(r.verdict.metrics.find((m) => m.metric === 'interactionRenders').needed, true);
+});
+
+test('render-count gate: any rise in avoidable renders, even below the effect size, keeps the count a regression', () => {
+  const r = gate(200, 212, [30, 31]);
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+});
+
+test('render-count gate: more renders at load are not excused by the journey (whole-run count)', () => {
+  const r = gate(200, 200, [30, 30], { load: [60, 100] }); // renders 260 → 300, all of it outside the journey
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+  assert.notEqual(r.verdict.metrics.find((m) => m.metric === 'renders').needed, true);
+});
+
+test('render-count gate: reports with avoidableRenders but no judgedRenders (1.5.0) are judged on the count alone', () => {
+  const r = gate(200, 212, [30, 30], { judged: null });
+  assert.equal(r.verdict.verdict, 'regressed', r.stdout);
+});
+
+test('render-count gate: fewer renders with fewer avoidable renders is IMPROVED', () => {
+  const r = gate(212, 200, [42, 30]);
+  assert.equal(r.verdict.verdict, 'improved', r.stdout);
+  assert.equal(r.code, 0);
+});
+
+test('verdict.json carries the codeState of the after report', () => {
+  const after = { ...report(), codeState: { hash: 'abc', files: 3 } };
+  const r = compare(report(), after);
+  assert.deepEqual(r.verdict.codeState, { hash: 'abc', files: 3 });
+  assert.equal(compare(report(), report()).verdict.codeState, null);
 });

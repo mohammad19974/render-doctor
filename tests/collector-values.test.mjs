@@ -44,7 +44,7 @@ test('valueEqual: dates by time, Maps and Sets by entries', () => {
   assert.equal(valueEqual(new Date(5), new Date(6)), false);
   assert.equal(valueEqual(new Map([['a', { x: 1 }]]), new Map([['a', { x: 1 }]])), true);
   assert.equal(valueEqual(new Map([['a', 1]]), new Map([['b', 1]])), false);
-  assert.equal(valueEqual(new Set([1, 2]), new Set([2, 1])), true);
+  assert.equal(valueEqual(new Set([1, 2]), new Set([2, 1])), false); // order now matters
   assert.equal(valueEqual(new Set([1]), new Set([2])), false);
   assert.equal(valueEqual(new Set([{ x: 1 }]), new Set([{ x: 1 }])), false); // set members by identity
 });
@@ -573,4 +573,193 @@ test('keyTracks: a key that changed exactly as a value of its owner did is a del
   assert.equal(keyTracks('a', 'a', 1, 2), false);
   assert.equal(keyTracks('1', '2', {}, {}), false);
   assert.equal(keyTracks(null, '2', 1, 2), false);
+});
+
+// ---------- parts compared by identity are fingerprinted: an in-place mutation is a real change ----------
+const copyOf = (s) => ({ ...s });
+
+test('fingerprint: an array over 50 entries pushed to in place is a real change', () => {
+  const rows = Array.from({ length: 60 }, (_, i) => i);
+  const s = { rows, page: 1 };
+  record(s);
+  rows.push(99);
+  assert.equal(compareValues(s, copyOf(s)), 'different');
+});
+
+test('fingerprint: a class instance whose nested array is mutated in place is a real change', () => {
+  class Cart { constructor() { this.items = []; } }
+  const cart = new Cart();
+  const s = { cart };
+  record(s);
+  cart.items.push('x');
+  assert.equal(compareValues(s, copyOf(s)), 'different');
+});
+
+test('fingerprint: a class instance whose primitive field is reassigned is a real change', () => {
+  class Model { constructor() { this.name = 'a'; } }
+  const m = new Model();
+  const s = { m };
+  record(s);
+  m.name = 'b';
+  assert.equal(compareValues(s, copyOf(s)), 'different');
+});
+
+test('fingerprint: an object mutated inside a Set is a real change', () => {
+  const a = { done: false };
+  const set1 = new Set([a]);
+  record(set1);
+  a.done = true;
+  assert.equal(compareValues(set1, new Set(set1)), 'different');
+});
+
+test('fingerprint: an object of 51 keys, one value reassigned, is a real change', () => {
+  const big = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, i]));
+  const s = { big };
+  record(s);
+  big.k0 = 'changed';
+  assert.equal(compareValues(s, copyOf(s)), 'different');
+});
+
+test('fingerprint: a leaf deeper than MAX_DEPTH reassigned is a real change', () => {
+  const leaf = { v: 1 };
+  const d = { a: { b: { c: { leaf } } } };
+  record(d);
+  leaf.v = 2;
+  assert.equal(compareValues(d, copyOf(d)), 'different');
+});
+
+test('fingerprint: the same six shapes WITHOUT a mutation stay equal (immutable updates keep F1/F2/F16 detection)', () => {
+  const rows = Array.from({ length: 60 }, (_, i) => i);
+  const s1 = { rows, page: 1 };
+  record(s1);
+  assert.equal(compareValues(s1, copyOf(s1)), 'equal');
+
+  class Cart { constructor() { this.items = []; } }
+  const s2 = { cart: new Cart() };
+  record(s2);
+  assert.equal(compareValues(s2, copyOf(s2)), 'equal');
+
+  class Model { constructor() { this.name = 'a'; } }
+  const s3 = { m: new Model() };
+  record(s3);
+  assert.equal(compareValues(s3, copyOf(s3)), 'equal');
+
+  const set1 = new Set([{ done: false }]);
+  record(set1);
+  assert.equal(compareValues(set1, new Set(set1)), 'equal');
+
+  const s5 = { big: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, i])) };
+  record(s5);
+  assert.equal(compareValues(s5, copyOf(s5)), 'equal');
+
+  const d = { a: { b: { c: { leaf: { v: 1 } } } } };
+  record(d);
+  assert.equal(compareValues(d, copyOf(d)), 'equal');
+});
+
+test('fingerprint: the same instance inside a fresh container is still equal by compareNow', () => {
+  class Model { constructor(id) { this.id = id; } }
+  const client = new Model(1);
+  assert.equal(compareNow({ client, user: 'a' }, { client, user: 'a' }), 'equal');
+});
+
+// ---------- an object with accessors, shared by identity, cannot be verified unchanged ----------
+test('accessors: an object with an own getter shared between two containers is unknown, and the getter never runs', () => {
+  let ran = 0;
+  const obj = {};
+  Object.defineProperty(obj, 'total', { get() { ran++; throw new Error('getter called'); }, enumerable: true, configurable: true });
+  const a = { x: obj };
+  record(a);
+  assert.equal(compareValues(a, { x: obj }), 'unknown');
+  assert.equal(ran, 0, 'a getter must never run');
+});
+
+test('accessors: a non-enumerable getter object shared by identity is unknown too, frozen or not', () => {
+  let ran = 0;
+  const hidden = Object.defineProperty({}, 'isDirty', { get() { ran++; return true; } });
+  const a = { x: hidden };
+  record(a);
+  assert.equal(compareValues(a, { x: hidden }), 'unknown');
+  // A getter can return a changing value even on a frozen object.
+  const frozen = Object.freeze(Object.defineProperty({}, 'isDirty', { get() { ran++; return true; } }));
+  const b = { x: frozen };
+  record(b);
+  assert.equal(compareValues(b, { x: frozen }), 'unknown');
+  const frozenEnumerable = Object.freeze({ a: 1, get total() { ran++; return 1; } });
+  const c = { x: frozenEnumerable };
+  record(c);
+  assert.equal(compareValues(c, { x: frozenEnumerable }), 'unknown');
+  assert.equal(ran, 0, 'a getter must never run');
+});
+
+test('hidden keys: an object with a non-enumerable own data key or a symbol key, shared by identity, is unknown (MobX-style admin symbol)', () => {
+  const hiddenData = Object.defineProperty({ a: 1 }, 'secret', { value: 1, enumerable: false, writable: true });
+  const a = { x: hiddenData };
+  record(a);
+  assert.equal(compareValues(a, { x: hiddenData }), 'unknown');
+  const admin = Symbol('mobx administration');
+  const observable = { a: 1, [admin]: { values: new Map() } };
+  const b = { x: observable };
+  record(b);
+  assert.equal(compareValues(b, { x: observable }), 'unknown');
+  const hiddenSymbol = Object.defineProperty({ a: 1 }, admin, { value: {}, enumerable: false });
+  const c = { x: hiddenSymbol };
+  record(c);
+  assert.equal(compareValues(c, { x: hiddenSymbol }), 'unknown');
+});
+
+// ---------- order matters for Set, Map and plain-object keys ----------
+test('order: Set entries in another order are different, in the same order equal', () => {
+  const a = new Set(['a', 'b', 'c']);
+  record(a);
+  assert.equal(compareValues(a, new Set(['c', 'a', 'b'])), 'different');
+  assert.equal(compareValues(a, new Set(['a', 'b', 'c'])), 'equal');
+});
+
+test('order: Map entries in another order are different, in the same order equal', () => {
+  const a = new Map([['x', 1], ['y', 2]]);
+  record(a);
+  assert.equal(compareValues(a, new Map([['y', 2], ['x', 1]])), 'different');
+  assert.equal(compareValues(a, new Map([['x', 1], ['y', 2]])), 'equal');
+});
+
+test('order: plain-object keys in another order are different, in the same order equal', () => {
+  const a = { b: 1, a: 2 };
+  record(a);
+  assert.equal(compareValues(a, { a: 2, b: 1 }), 'different');
+  assert.equal(compareValues(a, { b: 1, a: 2 }), 'equal');
+});
+
+// ---------- React development elements: key (and ref) are non-enumerable accessors on props ----------
+function devProps(p) {
+  const warn = () => { throw new Error('getter called'); };
+  warn.isReactWarning = true;
+  Object.defineProperty(p, 'key', { get: warn, configurable: true });
+  return p;
+}
+const devEl = (key, props, symbol = 'react.element') => ({ $$typeof: Symbol.for(symbol), type: 'li', key, ref: null, props: devProps(props) });
+
+for (const symbol of ['react.element', 'react.transitional.element']) {
+  test(`dev elements (${symbol}): a keyed list with the same content is equal, getters never run`, () => {
+    const prev = [devEl('1', { label: 'x' }, symbol)];
+    assert.equal(compareNow(prev, [devEl('1', { label: 'x' }, symbol)]), 'equal');
+    record(prev);
+    assert.equal(compareValues(prev, [devEl('1', { label: 'x' }, symbol)]), 'equal');
+  });
+
+  test(`dev elements (${symbol}): a different label is different`, () => {
+    const prev = [devEl('1', { label: 'x' }, symbol)];
+    assert.equal(compareNow(prev, [devEl('1', { label: 'y' }, symbol)]), 'different');
+    record(prev);
+    assert.equal(compareValues(prev, [devEl('1', { label: 'y' }, symbol)]), 'different');
+  });
+}
+
+test('dev elements: an accessor named key that is not React\'s warning getter is still unknown', () => {
+  const withKey = (props) => Object.defineProperty(props, 'key', { get() { throw new Error('getter called'); }, configurable: true });
+  const mk = () => ({ $$typeof: Symbol.for('react.element'), type: 'li', key: '1', ref: null, props: withKey({ label: 'x' }) });
+  assert.equal(compareNow([mk()], [mk()]), 'unknown');
+  const prev = [mk()];
+  record(prev);
+  assert.equal(compareValues(prev, [mk()]), 'unknown');
 });

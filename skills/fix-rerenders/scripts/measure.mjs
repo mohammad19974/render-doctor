@@ -2,7 +2,7 @@
 // Measure a running React app with real runtime data.
 //
 //   node measure.mjs --url http://localhost:5173 --scenario scenarios/editor.mjs \
-//        --runs 5 --cpu 4 --out .react-perf/before.json
+//        --runs 5 --cpu 4 --out .render-doctor/before.json
 //
 // Runs the scenario N times in fresh browser contexts, with the bippy-based
 // collector injected before React loads, CPU throttling via CDP, and browser
@@ -13,7 +13,7 @@
 // with --record-har and takes the first behavior snapshots), one extra run for the second behavior
 // snapshots (lib/behavior.mjs), and one each for --profile and --trace. Nothing that costs time
 // in the page is ever added to a measured run.
-import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cpus, homedir, platform, release, tmpdir } from 'node:os';
@@ -23,10 +23,12 @@ import { inferAppDir } from './lib/paths.mjs';
 import { renderReport, scoreLine, runScore } from './lib/render-report.mjs';
 import { COLLECTOR_URL, PROFILE_SAMPLING_US, profileFrames, summarizeProfiles, heaviestStep, formatProfile } from './lib/cpu-profile.mjs';
 import { isApiRequest, harEntry, harLog, harHash, harReplayer, unrecordable } from './lib/har.mjs';
+import { trackRequests, aggregateRequests } from './lib/state-activity.mjs';
 import { hashScenario } from './lib/scenario-hash.mjs';
 import { waitUntilReady, readyTimeouts } from './lib/ready.mjs';
 import { behaviorRecorder, BEHAVIOR_VERSION, MIN_SAMPLES } from './lib/behavior.mjs';
 import { makeCheck } from './lib/check.mjs';
+import { codeState } from './lib/code-state.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -47,7 +49,7 @@ try {
 
 // ---------- args ----------
 function parseArgs(argv) {
-  const a = { runs: 5, cpu: 4, out: '.react-perf/report.json', warmup: 1, settle: 500 };
+  const a = { runs: 5, cpu: 4, out: '.render-doctor/report.json', warmup: 1, settle: 500, behaviorSamples: MIN_SAMPLES };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const v = () => argv[++i];
@@ -58,6 +60,7 @@ function parseArgs(argv) {
     else if (k === '--out') a.out = v();
     else if (k === '--label') a.label = v();
     else if (k === '--warmup') a.warmup = +v();
+    else if (k === '--behavior-samples') a.behaviorSamples = +v();
     else if (k === '--settle') a.settle = +v();
     else if (k === '--ready-timeout') a.readyTimeout = +v();
     else if (k === '--trace') a.trace = v();
@@ -81,6 +84,7 @@ const badArg = [
   ['--runs', args.runs, Number.isInteger(args.runs) && args.runs >= 1],
   ['--cpu', args.cpu, args.cpu >= 1],
   ['--warmup', args.warmup, Number.isInteger(args.warmup) && args.warmup >= 0],
+  ['--behavior-samples', args.behaviorSamples, Number.isSafeInteger(args.behaviorSamples) && args.behaviorSamples >= MIN_SAMPLES],
   ['--settle', args.settle, args.settle >= 0],
   ['--ready-timeout', args.readyTimeout, args.readyTimeout === undefined || args.readyTimeout >= 0],
   ['--viewport', args.viewport && `${args.viewport.width}x${args.viewport.height}`, !args.viewport || (args.viewport.width > 0 && args.viewport.height > 0)],
@@ -89,7 +93,8 @@ if (badArg) { console.error(`Invalid ${badArg[0]} value: ${badArg[1]}`); process
 if (args.url) { try { new URL(args.url); } catch { console.error(`Invalid --url: ${args.url}`); process.exit(2); } }
 if (args.help || !args.url) {
   console.log(`Usage: node measure.mjs --url <app url> [--scenario file.mjs] [--runs 5] [--cpu 4]
-  [--out .react-perf/report.json] [--label before] [--warmup 1] [--settle 500] [--dry-run]
+  [--out .render-doctor/report.json] [--label before] [--warmup 1] [--settle 500] [--dry-run]
+  [--behavior-samples 2]                   minimum unmeasured snapshots per step (includes warm-ups; at least 2)
   [--record-har api.har | --har api.har]   freeze the app's API: record fetch/XHR responses once, replay them in every run
   [--expect-diff before.json]              stop after the warm-up when the page still runs the code of that report
   [--app-dir packages/apps/web]            the app's folder when running from a monorepo root
@@ -116,7 +121,7 @@ let expected = null;
 if (args.expectDiff) {
   try { expected = JSON.parse(readFileSync(resolve(args.expectDiff), 'utf8')); } catch (e) { usage(`Cannot read --expect-diff report ${args.expectDiff}: ${e.message}`); }
   if (!expected || typeof expected !== 'object' || !REPORT_TOOLS.has(expected.tool) || !expected.config || !expected.metrics)
-    usage(`--expect-diff ${args.expectDiff} is not a measure.mjs report (pass the baseline, e.g. .react-perf/before.json).`);
+    usage(`--expect-diff ${args.expectDiff} is not a measure.mjs report (pass the baseline, e.g. .render-doctor/before.json).`);
 }
 // Frozen API responses (lib/har.mjs). With --record-har the last warm-up run fills `replay`.
 let replay = null, harInfo = null;
@@ -143,6 +148,7 @@ let scenario = async ({ page, step }) => {
 let scenarioPath = null;
 let scenarioHash = null;
 let scenarioImports = [];
+let dynamicText = [];
 if (args.scenario) {
   scenarioPath = resolve(args.scenario);
   if (!existsSync(scenarioPath)) { console.error(`Scenario not found: ${scenarioPath}`); process.exit(2); }
@@ -156,6 +162,19 @@ if (args.scenario) {
     process.exit(2);
   }
   if (mod.path) args.path = mod.path;
+  if (mod.dynamicText !== undefined) {
+    if (!Array.isArray(mod.dynamicText) || !mod.dynamicText.every((s) => typeof s === 'string' && s.trim()))
+      usage('Scenario dynamicText must be an array of non-empty CSS selector strings.');
+    dynamicText = [...mod.dynamicText];
+  }
+}
+
+async function validateDynamicText(page) {
+  if (!dynamicText.length) return;
+  const invalid = await page.evaluate((selectors) => selectors.find((selector) => {
+    try { document.documentElement.matches(selector); return false; } catch { return true; }
+  }), dynamicText);
+  if (invalid) throw new Error(`Invalid dynamicText CSS selector: ${invalid}`);
 }
 
 // ---------- browser ----------
@@ -289,6 +308,7 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
   if (auth) await restoreSession(context, auth);
   await context.addInitScript({ content: profile ? `${collector}\n//# sourceURL=${COLLECTOR_URL}` : collector });
   const page = await context.newPage();
+  const requests = kind === 'measured' ? trackRequests(page) : null;
   // Hash every document, script and stylesheet this run is served (lib/served.mjs). Reading the
   // bodies costs browser round trips, so it is done in a warm-up run, never in a measured one.
   const served = fingerprint ? trackPage(page) : null;
@@ -346,7 +366,7 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
   let inScenario = false;
   const journey = { marked: false, url: null }; // the document the first step() was called in
   // What the user sees at the end of each step (lib/behavior.mjs): in unmeasured runs only.
-  const recorder = snapshots ? behaviorRecorder(page, { cpu: args.cpu, cdp }) : null;
+  const recorder = snapshots ? behaviorRecorder(page, { cpu: args.cpu, cdp, dynamicText }) : null;
   // One CPU profile per step: stopped and started again where the step changes.
   const segments = profile ? [] : null;
   const cut = async () => segments.push({ step: currentStep, profile: (await cdp.send('Profiler.stop')).profile });
@@ -361,6 +381,7 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
     if (segments && next !== currentStep) { await cut(); await cdp.send('Profiler.start'); }
     await changeStep(page, next, inScenario ? journey : null, currentStep);
     currentStep = next;
+    requests?.step(next);
   };
   if (segments) {
     await cdp.send('Profiler.enable');
@@ -369,6 +390,7 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
   }
   const t0 = Date.now();
   const response = await page.goto(url, { waitUntil: 'load' });
+  if (recorder) await validateDynamicText(page);
   if (response && response.status() >= 400) pageError(`HTTP ${response.status()} loading ${url}`);
   const hasCollector = await page.evaluate(() => !!window.__RPA__);
   if (!hasCollector) throw new Error('Collector did not load in the page (CSP? non-Chromium?).');
@@ -381,7 +403,7 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
     process.stderr.write(`${runLabel}: React made no commit in the ${round(READY.firstCommitMs / 1000, 1)} s after the page loaded; starting the scenario anyway\n`);
   if (!loginChecked) {
     loginChecked = true;
-    const login = await checkLanded(page, url, { hasAuth: Boolean(auth), file: args.storageState || '.react-perf/auth.json' });
+    const login = await checkLanded(page, url, { hasAuth: Boolean(auth), file: args.storageState || '.render-doctor/auth.json' });
     if (login) { loginWarning = login.message; process.stderr.write(`! ${login.message}\n`); }
   }
   try {
@@ -405,6 +427,8 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
     return { profiles: segments, behavior, wallMs: Date.now() - runStart };
   }
 
+  // Stop before hook inspection or closing the page can create/cancel requests.
+  const network = requests?.finish();
   // Browser metrics first: dump() inspects hooks by re-running components, and that work must
   // not count as the page's script time or heap. Lift CPU throttling before dump() so hook
   // inspection runs at full speed (calibrate() creates its own page with args.cpu).
@@ -429,7 +453,7 @@ async function runOnce(browser, runIndex, { kind = 'measured', fingerprint = fal
   await page.close();
   calibration.push(...await calibrate(context)); // and once more after the scenario
   await context.close();
-  return { data, cdp: m, scenarioMs, wallMs: Date.now() - runStart, consoleErrors, served: codeSeen, calibration, recorded, api: session ? session.stats : null, ready, behavior };
+  return { data, cdp: m, scenarioMs, wallMs: Date.now() - runStart, consoleErrors, served: codeSeen, calibration, recorded, api: session ? session.stats : null, ready, behavior, network };
 }
 
 // ---------- per-run totals ----------
@@ -475,16 +499,17 @@ function totals(run) {
     // source location / got one from a sibling element (collector: identify).
     calibrationMs: round(median(run.calibration), 2),
     // The render score of this run alone and its avoidable renders: their spread across runs is
-    // the noise any score difference has to beat (compare.mjs).
-    ...(() => { const r = runScore(d.components); return { renderScore: r.score, avoidableRenders: r.avoidable }; })(),
+    // the noise any score difference has to beat (compare.mjs). judgedRenders: the journey's
+    // renders whose cause could be judged (needed or avoidable): compare.mjs lets a rise in renders
+    // pass only when it is made of judged, needed ones.
+    ...(() => { const r = runScore(d.components); return { renderScore: r.score, avoidableRenders: r.avoidable, judgedRenders: r.judged }; })(),
     unsitedRenders: d.unsitedRenders || 0,
     recoveredRenders: d.recoveredRenders || 0,
   };
 }
 
-function stepMetrics(runs) {
-  const steps = new Set(runs.flatMap((r) => r.data.commits.map((c) => c.step)));
-  const out = {};
+function stepMetrics(runs, steps) {
+  const out = Object.create(null);
   for (const st of steps) {
     const per = runs.map((r) => {
       const cs = r.data.commits.filter((c) => c.step === st);
@@ -656,6 +681,7 @@ async function runDry(browser) {
   try {
     const response = await page.goto(url, { waitUntil: 'load' });
     if (response && response.status() >= 400) throw new Error(`HTTP ${response.status()} loading ${url}`);
+    await validateDynamicText(page);
     await scenario({ page, step, check: makeCheck(page), url, run: 0 });
     if (journey.marked && await documentReplaced(page)) throw navigationError(currentStep, journey.url, page.url());
     console.log(`DRY-RUN OK · ${url} · steps: ${steps.join(' → ')} · ${round((Date.now() - t0) / 1000, 1)}s`);
@@ -683,6 +709,9 @@ let profileRun = null, profileError = null, traceError = null;
 // What the user sees at the end of every step, from the runs that are not measured.
 const behaviorSamples = [];
 let servedCode = null; // null without a warm-up run (--warmup 0): compare.mjs then skips the same-code check
+// The source code this measurement ran, taken before the first run: an edit made while it runs
+// makes it stale (lib/code-state.mjs; the Stop hook compares it with the code at the end).
+const measuredCode = codeState(args.appDir ? resolve(args.appDir) : process.cwd());
 try {
   // The last warm-up run is fingerprinted: it is the one closest to the measured runs, so a
   // rebuild that lands during the warm-up is less likely to leave an old fingerprint.
@@ -694,13 +723,20 @@ try {
     process.stderr.write(`warmup ${i + 1}/${args.warmup} done (${round(warm.wallMs / 1000, 1)}s)\n`);
     if (last && args.recordHar) {
       const har = harLog(warm.recorded.entries.map(harEntry));
-      try { ensureOutDir(resolve(args.recordHar)); writeFileSync(resolve(args.recordHar), JSON.stringify(har)); } catch (e) {
+      // API responses of a logged-in user: readable by the owner only (mode applies to a new file, chmod to an old one).
+      let chmodError = null;
+      // A fresh file (owner-only from the start) renamed into place: rename replaces a planted
+      // symlink instead of writing the session's API responses to wherever it points.
+      const harTmp = `${resolve(args.recordHar)}.${process.pid}.tmp`;
+      try { ensureOutDir(resolve(args.recordHar)); writeFileSync(harTmp, JSON.stringify(har), { mode: 0o600, flag: 'wx' }); renameSync(harTmp, resolve(args.recordHar)); } catch (e) {
+        try { rmSync(harTmp, { force: true }); } catch { /* best effort */ }
         const err = new Error(`Cannot write --record-har ${args.recordHar}: ${e.message}. Nothing was measured.`);
         err.sameCode = true; // reported and exited the same way: a message, no stack
         throw err;
       }
       replay = harReplayer(har);
-      harInfo = { file: resolve(args.recordHar), hash: harHash(har), entries: replay.entries, recorded: true, dropped: warm.recorded.dropped, unanswered: warm.recorded.unanswered };
+      try { chmodSync(resolve(args.recordHar), 0o600); } catch (e) { chmodError = e.code || e.message; }
+      harInfo = { file: resolve(args.recordHar), hash: harHash(har), entries: replay.entries, recorded: true, dropped: warm.recorded.dropped, unanswered: warm.recorded.unanswered, chmodError };
       process.stderr.write(`recorded ${replay.entries} API response(s) → ${args.recordHar}; the measured runs replay them\n`);
     }
   }
@@ -721,11 +757,9 @@ try {
     runs.push(r);
     process.stderr.write(`run ${i + 1}/${args.runs} done (${round(r.wallMs / 1000, 1)}s)\n`);
   }
-  // The second behavior sample, after the measured runs: as far from the warm-up as this
-  // measurement allows, so content that changes by itself (a clock, an id, data the runs added)
-  // shows as different between the two and is left out by compare.mjs. A scenario that fails
-  // here fails the measurement like in any other run.
-  for (let i = 0, n = Math.max(1, MIN_SAMPLES - behaviorSamples.length); i < n; i++) {
+  // Always sample after the measured runs, even with multiple warm-ups. Extra behavior
+  // samples never enter the measured medians, but their scenario checks must pass too.
+  for (let i = 0, n = Math.max(1, args.behaviorSamples - behaviorSamples.length); i < n; i++) {
     const b = await runOnce(browser, -1, { kind: 'behavior', snapshots: true });
     behaviorSamples.push({ run: `after the measured runs${n > 1 ? ` ${i + 1}` : ''}`, steps: b.behavior });
     process.stderr.write(`behavior run done (${round(b.wallMs / 1000, 1)}s)\n`);
@@ -804,7 +838,8 @@ const behavior = { version: BEHAVIOR_VERSION, samples: behaviorSamples };
   const snaps = behaviorSamples.flatMap((s) => s.steps);
   const failed = snaps.filter((s) => s.error), restless = snaps.filter((s) => s.settled === false);
   if (failed.length) warnings.push(`Behavior snapshots: ${failed.length} of ${snaps.length} could not be taken (after "${failed[0].step}": ${failed[0].error}). compare.mjs cannot check the visible output of those steps.`);
-  if (restless.length) warnings.push(`Behavior snapshots: the page had not settled when ${restless.length} of ${snaps.length} were taken (after "${restless[0].step}": ${restless[0].unsettled}). What keeps changing is left out of compare.mjs's visible-behavior check; if a step ends while its result is still on its way, wait for that result in the scenario (check.text, waitForSelector).`);
+  if (restless.length) warnings.push(`Behavior snapshots: the page had not settled when ${restless.length} of ${snaps.length} were taken (after "${restless[0].step}": ${restless[0].unsettled}). This can block an IMPROVED verdict; wait for the result in the scenario (check.text, waitForSelector).`);
+  if (dynamicText.length && !snaps.some((s) => s.masked)) warnings.push('The scenario declares dynamicText but no visible text matched. Check the CSS selectors.');
 }
 {
   const dropped = Math.max(...runs.map((r) => r.data.droppedCommits || 0));
@@ -833,6 +868,9 @@ if (replay) {
   const liveRuns = runs.filter((r) => r.api?.missed > 0).length;
   const sample = [...new Set(runs.flatMap((r) => r.api?.missedSample || []))].slice(0, 3);
   if (missed > 0) warnings.push(`Up to ${missed} API request(s) per run (in ${liveRuns} of ${runs.length} runs) were not in the HAR and went to the live backend (${sample.join(', ')}). If the scenario or the app's requests changed, record again with --record-har; a request with a changing URL or body (a timestamp, a random id) can never match.`);
+  if (harInfo.chmodError) warnings.push(`Could not make ${args.recordHar} readable by its owner only (${harInfo.chmodError}): it holds API responses of this session.`);
+  if (harInfo.recorded && !(() => { try { return realpathSync(harInfo.file); } catch { return harInfo.file; } })().split(sep).includes('.render-doctor'))
+    warnings.push(`${args.recordHar} holds the API responses of this session (user data, tokens in response bodies) and is not inside .render-doctor/, which git ignores: do not commit it unless it was recorded against test data.`);
   if (harInfo.dropped?.length) warnings.push(`${harInfo.dropped.length} API response(s) were left out of the recording, so those requests go to the live backend: ${harInfo.dropped.slice(0, 3).join(' | ')}.`);
   if (harInfo.unanswered) warnings.push(`${harInfo.unanswered} API request(s) got no response while recording (backend down, CORS, aborted): they are not in the HAR.`);
   if (!replay.entries) warnings.push(harInfo.dropped?.length || harInfo.unanswered
@@ -1057,6 +1095,8 @@ const runMedianMs = Math.round(median(runs.map((r) => r.wallMs)));
 const scenarioMedianMs = Math.round(median(runs.map((r) => r.scenarioMs)));
 const appDir = detectAppDir(appBase);
 
+// Explicit steps include API-only and direct DOM updates with no React commit.
+const steps = [...new Set(runs.flatMap((r) => [...r.network.keys(), ...r.data.commits.map((c) => c.step)]))];
 const report = {
   tool: 'render-doctor', version: 1, label: args.label || null,
   createdAt: new Date().toISOString(),
@@ -1064,21 +1104,23 @@ const report = {
   config: { url: args.url, path: args.path || null, scenario: scenarioPath, scenarioHash,
     // The local files the scenario imports: part of scenarioHash (lib/scenario-hash.mjs).
     ...(scenarioImports.length ? { scenarioImports } : {}),
-    runs: args.runs, cpu: args.cpu, warmup: args.warmup,
+    runs: args.runs, cpu: args.cpu, warmup: args.warmup, behaviorSamples: args.behaviorSamples, dynamicText,
     viewport: args.viewport ? `${args.viewport.width}x${args.viewport.height}` : '1280x800', ...(appDir ? { appDir } : {}),
     // API responses replayed from a HAR (null: live backend). compare.mjs needs both sides alike.
     har: harInfo ? { file: harInfo.file, hash: harInfo.hash, entries: harInfo.entries } : null },
   environment: { chrome: chromeVersion, headless: !args.headed, node: process.version, os: `${platform()} ${release()}`, cpu: cpus()[0]?.model || null },
   react: { version: first.reactVersion, buildType },
   served: servedCode,
+  // The source files this measurement ran (null outside git): lib/code-state.mjs.
+  codeState: measuredCode,
   network: replay ? { replayed: median(runs.map((r) => r.api?.served || 0)), live: Math.max(...runs.map((r) => r.api?.missed || 0)), liveRuns: runs.filter((r) => r.api?.missed > 0).length } : null,
+  networkByStep: aggregateRequests(runs.map((r) => r.network)),
   warnings, pageErrors: errs, metrics,
   components,
   interactions: topInteractions(runs),
   loafScripts: topLoafScripts(runs),
-  // Every step that committed in any run, in the order of first appearance (a step can be idle in the first run).
-  steps: [...new Set(runs.flatMap((r) => r.data.commits.map((c) => c.step)))],
-  stepMetrics: stepMetrics(runs),
+  steps,
+  stepMetrics: stepMetrics(runs, steps),
   // --trace: recorded in an extra run after the measured ones (null when that run failed).
   trace: args.trace && !traceError ? resolve(args.trace) : null,
   // How each measured run started: 'ready', 'busy' (never went quiet) or 'no-commit' (lib/ready.mjs).
@@ -1114,6 +1156,7 @@ console.log([
   `  (of which collector overhead ${metrics.collectorOverheadMs.median} ms/run: inside scriptMs, inpMs and LoAF, not in React render time or counts)`,
   ...(rr ? [`Render score: ${scoreLine(rr)} — ${rr.avoidable} of ${rr.renders} ${rr.scope === 'load' ? 'page-load' : 'interaction'} renders/run were avoidable (causes and components: diagnose.mjs)`] : []),
   ...(harInfo ? [`API: ${report.network.replayed} response(s)/run replayed from ${args.har || args.recordHar}${harInfo.recorded ? ' (recorded in the warm-up run; use --har with this file for the next measurements)' : ''}${report.network.live ? `, up to ${report.network.live} went to the live backend` : ''}`] : []),
+  ...(measuredCode ? [] : ['Source fingerprint: none (not a git repository, or git took over 10 s), so the Stop hook can only see edits made with the edit tools, not ones made through the shell.']),
   ...(appDir && appBase !== process.cwd() ? [`App folder: ${appDir} (chosen by: ${appHow}; locations starting with src/ are inside it)`]
     // Not the app's folder and no single app found below: say so instead of looking in the wrong place.
     : !args.appDir && !existsSync(join(process.cwd(), 'src')) ? ['App folder: not found from this directory (no src/ here, and no single app below it). Run from the app folder or pass --app-dir so components without a location can be looked up in its src/.'] : []),
